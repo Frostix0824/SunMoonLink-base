@@ -230,7 +230,8 @@ namespace crash {
   endpoint_from(const std::string &conf_text) {
     if (const char *env = std::getenv("SUNSHINE_TELEMETRY_ENDPOINT"); env && *env) return env;
     if (auto v = conf_value(conf_text, "telemetry_endpoint"); !v.empty()) return v;
-    return "https://api.alkaidlab.com";
+    // SML base patch: no vendor endpoint baked in; an install that names one is still refused by telemetry::post_once
+    return "";
   }
 
   std::string

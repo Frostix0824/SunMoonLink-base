@@ -60,7 +60,7 @@ namespace telemetry {
 
   struct service_options_t {
     std::filesystem::path dir;  ///< <config>/telemetry: install_id and queue/
-    std::string endpoint = "https://api.alkaidlab.com";  ///< base; batches go to <endpoint>/v1/events
+    std::string endpoint = "";  ///< base; batches go to <endpoint>/v1/events. SML base patch: empty, the vendor's host is not named in this build
     std::size_t ring_max = 2000;
     std::int64_t aggregate_interval_ms = 0;  ///< > 0: high-volume events are held and uploaded merged at most this often (and at exit); 0 sends every event as it is
     std::size_t flush_events = 200;  ///< a full buffer asks for a flush

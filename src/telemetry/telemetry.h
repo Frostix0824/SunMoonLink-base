@@ -32,9 +32,10 @@ namespace telemetry {
   /** The config keys of the two choices (the same ones the Web UI and the Panel save): usage statistics, error reports. Both on unless the person said off. */
   inline constexpr std::string_view CONFIG_KEY_USAGE = "telemetry_consent";
   inline constexpr std::string_view CONFIG_KEY_ERRORS = "telemetry_errors";
-  /** Overrides the endpoint (tests point it at a local mock); default https://api.alkaidlab.com. */
+  /** Overrides the endpoint (tests point it at a local mock); default: none (empty). */
   inline constexpr std::string_view CONFIG_KEY_ENDPOINT = "telemetry_endpoint";
-  inline constexpr std::string_view DEFAULT_ENDPOINT = "https://api.alkaidlab.com";
+  /** SML base patch: no default endpoint. The vendor's host is not named anywhere in this build. */
+  inline constexpr std::string_view DEFAULT_ENDPOINT = "";
 
   /** Read the consent, open <config dir>/telemetry, start the sender thread and the log tally. Safe to call once; later calls do nothing. */
   void start();
@@ -60,7 +61,7 @@ namespace telemetry {
   std::optional<nlohmann::json> identity();
   /** The install id, empty while both choices are off. */
   std::string install_id();
-  /** The endpoint base, e.g. https://api.alkaidlab.com. */
+  /** The endpoint base (empty in this build). */
   std::string endpoint();
   /** The two choices, the endpoint and the sender's counters (GET /api/telemetry/status). */
   nlohmann::json status();

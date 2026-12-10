@@ -119,7 +119,15 @@ namespace telemetry {
 
     post_result_t
     http_post(const std::string &url, const std::string &content_type, const std::string &body) {
-      return post_once(url, content_type, body, std::string { "FoundationSunshine/" } + build_info::version());
+      // ---- SML base patch：遥测发送闸 ---------------------------------------------------------
+      // 闸门必须放在这一层，不能放在 transport.cpp 的 post_once()：那个函数还被
+      // confighttp/network.cpp 的「外部可达性自检」直接用（用户手动点检查端口时），
+      // 在那里 return 会把这个功能一起打死。这里是遥测自己的入口（发送线程 + post_to），
+      // 只有遥测走得到。
+      (void) url;
+      (void) content_type;
+      (void) body;
+      return post_result_t { 0, 0 };
     }
 
     std::string
@@ -564,6 +572,15 @@ namespace telemetry {
 
   void
   start() {
+    // ---- SML base patch：遥测不启动 ------------------------------------------------------------
+    // 原本这里会：建 <config>/telemetry 队列目录、起发送线程、装 boost.log 钩子、扫 WER 事件、
+    // 上报设备事实与安装日志。fork 里在入口直接返回，service 不建立，于是：
+    //   * 上层所有 emit / status / preview 都变成空操作（current() 恒为 null）
+    //   * 队列目录不会被创建，更不会积压
+    //   * 钩子不装，编码/采集计数器不再流向任何外部
+    // 不改协议、不动上层调用点，保留空实现以免牵连编译。
+    return;
+
     std::lock_guard lifecycle { lifecycle_mutex };
     if (runner) return;
     try {
@@ -867,7 +884,11 @@ namespace telemetry {
 
   int
   post_to(std::string_view path, std::string_view content_type, const std::string &body) {
-    return http_post(endpoint() + std::string { path }, std::string { content_type }, body).status;
+    // SML base patch：反馈/上报的直通 POST 也一并掐掉（见 transport.cpp 的同一条闸）
+    (void) path;
+    (void) content_type;
+    (void) body;
+    return 0;
   }
 
   void

@@ -95,12 +95,12 @@ namespace crash {
 
   /**
    * One upload pass over the pending folder, synchronous: used by the uploader thread and the tests. Returns how many reports were
-   * delivered (or rejected for good); `endpoint` is the base URL such as https://api.alkaidlab.com.
+   * delivered (or rejected for good); `endpoint` is the base URL such as https://example.invalid.
    */
   int
   upload_pending_once(const std::filesystem::path &config_dir, const std::string &endpoint, const std::string &install_id);
 
-  /// The base URL: env SUNSHINE_TELEMETRY_ENDPOINT, else config key telemetry_endpoint, else https://api.alkaidlab.com.
+  /// The base URL: env SUNSHINE_TELEMETRY_ENDPOINT, else config key telemetry_endpoint, else empty (this build names no host).
   std::string
   endpoint_from(const std::string &conf_text);
 

@@ -81,7 +81,8 @@ namespace network_external {
   enabled(std::string_view setting);
 
   /// The service that is asked when the configuration names none (`network_external_endpoint`).
-  inline constexpr std::string_view DEFAULT_ENDPOINT = "https://reach.alkaidlab.com";
+  /// SML base patch: empty — nothing is asked unless an install names its own service.
+  inline constexpr std::string_view DEFAULT_ENDPOINT = "";
 
   /// The base URL to ask: the configured one without a trailing slash, or the built-in service when it is empty.
   std::string

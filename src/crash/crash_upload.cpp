@@ -111,48 +111,15 @@ namespace crash {
     /// One multipart POST. `dump`, `log` and `image` (the screenshot of a feedback report) are optional.
     answer_t
     post(const std::string &url, const std::string &meta, const std::string &dump, const logfile::packed_t *log = nullptr, const std::string *image = nullptr, long timeout_s = 120) {
-      answer_t answer;
-      CURL *curl = curl_easy_init();
-      if (!curl) return answer;
-      curl_mime *mime = curl_mime_init(curl);
-      auto *part = curl_mime_addpart(mime);
-      curl_mime_name(part, "meta");
-      curl_mime_data(part, meta.data(), meta.size());
-      curl_mime_type(part, "application/json");
-      if (!dump.empty()) {
-        part = curl_mime_addpart(mime);
-        curl_mime_name(part, "dump");
-        curl_mime_data(part, dump.data(), dump.size());
-        curl_mime_filename(part, "crash.dmp");
-        curl_mime_type(part, "application/octet-stream");
-      }
-      if (log) add_log_parts(mime, *log);
-      if (image) {
-        part = curl_mime_addpart(mime);
-        curl_mime_name(part, "image");
-        curl_mime_data(part, image->data(), image->size());
-        curl_mime_filename(part, "screenshot");
-        curl_mime_type(part, "application/octet-stream");  // the server judges by the first bytes
-      }
-      curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-      curl_easy_setopt(curl, CURLOPT_MIMEPOST, mime);
-      curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, collect_body);
-      curl_easy_setopt(curl, CURLOPT_WRITEDATA, &answer.body);
-      curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, header_line);
-      curl_easy_setopt(curl, CURLOPT_HEADERDATA, &answer.retry_after);
-      curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
-      curl_easy_setopt(curl, CURLOPT_TIMEOUT, timeout_s);
-      curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
-      curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-      curl_easy_setopt(curl, CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_2);
-      curl_easy_setopt(curl, CURLOPT_USERAGENT, "FoundationSunshine-crash/1");
-      curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
-      curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, stop_requested);
-      const CURLcode rc = curl_easy_perform(curl);
-      if (rc == CURLE_OK) curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &answer.status);
-      curl_mime_free(mime);
-      curl_easy_cleanup(curl);
-      return answer;
+      // SML base patch: the crash uploader had its own CURL path beside telemetry::post_once; it is refused here too.
+      // status 0 == nothing answered; the caller keeps the report on disk instead of delivering it.
+      (void) url;
+      (void) meta;
+      (void) dump;
+      (void) log;
+      (void) image;
+      (void) timeout_s;
+      return answer_t {};
     }
 
     /// The configured log path (sunshine.conf log_path), else sunshine.log in the config directory.

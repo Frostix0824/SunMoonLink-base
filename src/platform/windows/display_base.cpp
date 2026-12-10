@@ -655,17 +655,34 @@ namespace platf::dxgi {
     //   2 - last resort: if the configured adapter never matched, drop the
     //       filter and accept any adapter so a misconfigured / stale
     //       adapter_name doesn't make capture init fail outright.
-    for (int tries = 0; tries < 3 && !output; ++tries) {
+    //   2 - last resort: if the configured adapter never matched, drop the
+    //       filter and accept any adapter so a misconfigured / stale
+    //       adapter_name doesn't make capture init fail outright.
+    //   3 - SML base patch: same for a stale output_name (an install whose
+    //       config still names a display or a VDD that is not there any more
+    //       must still get a picture instead of a black screen).
+    for (int tries = 0; tries < 4 && !output; ++tries) {
       if (tries == 1) {
         SetThreadExecutionState(ES_DISPLAY_REQUIRED);
         Sleep(500);
       }
       if (tries == 2) {
         if (adapter_name.empty()) {
+          if (output_name.empty()) {
+            break;
+          }
+        }
+        else {
+          BOOST_LOG(warning) << "[Display Init] Configured adapter ["sv << to_utf8(adapter_name) << "] did not match any enumerated adapter; falling back to auto-select"sv;
+          adapter_name.clear();
+        }
+      }
+      if (tries == 3) {
+        if (output_name.empty()) {
           break;
         }
-        BOOST_LOG(warning) << "[Display Init] Configured adapter ["sv << to_utf8(adapter_name) << "] did not match any enumerated adapter; falling back to auto-select"sv;
-        adapter_name.clear();
+        BOOST_LOG(warning) << "[Display Init] Configured output ["sv << to_utf8(output_name) << "] did not match any capturable display; falling back to the first one"sv;
+        output_name.clear();
       }
 
       for (int x = 0; factory->EnumAdapters1(x, &adapter_p) != DXGI_ERROR_NOT_FOUND; ++x) {

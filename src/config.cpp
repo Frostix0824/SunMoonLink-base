@@ -588,7 +588,7 @@ namespace config {
     {},  // external_ip
     {},  // external_endpoints
     {},  // stun_servers
-    "enabled",  // network_external_check
+    "disabled",  // network_external_check: SML base patch — the outside check asks a service on the internet, so it is off unless the person turns it on
     {},  // network_external_endpoint
     "enabled",  // network_bypass_proxy
     {
@@ -609,8 +609,8 @@ namespace config {
 
     10,  // pair_max_attempts: default 10 attempts per IP per 60s
 
-    true,  // client_fingerprint_remote_rules
-    "https://raw.githubusercontent.com/AlkaidLab/sunshine-client-fingerprint-rules/main/stable.json",
+    false,  // client_fingerprint_remote_rules: SML base patch — the default build fetches nothing from the internet
+    "",  // client_fingerprint_rules_url: SML base patch — no remote rules source baked in
     {},  // client_fingerprint_rules_certificate (empty uses the pinned built-in certificate)
     24,  // client_fingerprint_rules_refresh_hours
   };

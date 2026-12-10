@@ -55,4 +55,26 @@ namespace nvhttp::pairing {
   void
   pair_http(resp_http_t response, req_http_t request);
 
+  /**
+   * @brief 0.2-09b: stores the pairing-password digest (lowercase SHA-256 hex)
+   *        and this machine's device name in the core state file.
+   * @return false when the digest is malformed or the state cannot be saved.
+   */
+  bool
+  set_sml_pairing_secret(const std::string &hash_hex, const std::string &device_name);
+
+  /**
+   * @brief 0.2-09b: certificate exchange route served without a paired
+   *        certificate (POST /sml/pair on 47984).
+   */
+  void
+  sml_pair_https(resp_https_t response, req_https_t request);
+
+  /**
+   * @brief 0.2-09b: JSON array of peers that paired into this machine
+   *        ([{ip, name, at}]) so the local panel can add their cards.
+   */
+  std::string
+  sml_peers_json();
+
 }  // namespace nvhttp::pairing

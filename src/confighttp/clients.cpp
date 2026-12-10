@@ -251,6 +251,119 @@ namespace confighttp::clients {
       send_response(response, output);
     }
 
+    /**
+     * @brief 0.2-09b: the local panel pushes the pairing-password digest and
+     *        this machine's device name here.
+     *
+     * Same gate as the certificate import: this machine only (loopback peer,
+     * no forwarding headers) plus the local token. The plaintext password never
+     * comes through this route — only its SHA-256, which is what the core keeps
+     * in its own state file.
+     */
+    void
+    setPairingSecret(resp_https_t response, req_https_t request) {
+      if (!check_content_type(response, request, "application/json")) return;
+
+      const auto peer = request->remote_endpoint().address();
+      const bool forwarded = request->header.find("x-forwarded-for") != request->header.end() ||
+                             request->header.find("forwarded") != request->header.end() ||
+                             request->header.find("x-real-ip") != request->header.end();
+      if (!peer.is_loopback() || forwarded) {
+        BOOST_LOG(warning) << "SetPairingSecret: refused a request from ["sv << net::addr_to_normalized_string(peer) << ']';
+        write_json_error(std::move(response), web::StatusCode::forbidden, "This route is available only on this machine");
+        return;
+      }
+
+      if (!authenticate(response, request)) return;
+
+      print_req(request);
+
+      const auto token_range = request->header.equal_range(std::string { local_auth_token::header_name });
+      if (token_range.first == token_range.second ||
+          std::next(token_range.first) != token_range.second ||
+          !local_auth_token::matches(token_range.first->second)) {
+        BOOST_LOG(warning) << "SetPairingSecret: local token missing or wrong"sv;
+        write_json_error(std::move(response), web::StatusCode::forbidden, "The local token is required");
+        return;
+      }
+
+      nlohmann::json output {
+        { "status", false },
+      };
+
+      try {
+        std::stringstream body;
+        body << request->content.rdbuf();
+        const auto input = nlohmann::json::parse(body.str());
+        if (!input.is_object()) {
+          throw std::invalid_argument("sha256 and device_name are required");
+        }
+
+        const auto hash_it = input.find("sha256");
+        if (hash_it == input.end() || !hash_it->is_string()) {
+          throw std::invalid_argument("sha256 must be a lowercase 64-character hex string");
+        }
+        const auto hash_hex = hash_it->get<std::string>();
+
+        std::string device_name { "SunMoonLink" };
+        if (const auto name_it = input.find("device_name"); name_it != input.end()) {
+          if (!name_it->is_string()) {
+            throw std::invalid_argument("device_name must be a string of at most 64 bytes");
+          }
+          device_name = name_it->get<std::string>();
+          if (device_name.size() > 64) {
+            throw std::invalid_argument("device_name must be a string of at most 64 bytes");
+          }
+        }
+
+        if (!nvhttp::pairing::set_sml_pairing_secret(hash_hex, device_name)) {
+          throw std::invalid_argument("sha256 must be a lowercase 64-character hex string");
+        }
+
+        BOOST_LOG(info) << "SetPairingSecret: pairing password updated, device name ["sv << device_name << ']';
+        output["status"] = true;
+      }
+      catch (const std::exception &e) {
+        BOOST_LOG(warning) << "SetPairingSecret: "sv << e.what();
+        output["error"] = e.what();
+      }
+
+      send_response(response, output);
+    }
+
+    /**
+     * @brief 0.2-09b: peers that paired into this machine, so the local panel
+     *        can create the missing cards. Same gate as import / pairing-secret.
+     */
+    void
+    getSmlPeers(resp_https_t response, req_https_t request) {
+      const auto peer = request->remote_endpoint().address();
+      const bool forwarded = request->header.find("x-forwarded-for") != request->header.end() ||
+                             request->header.find("forwarded") != request->header.end() ||
+                             request->header.find("x-real-ip") != request->header.end();
+      if (!peer.is_loopback() || forwarded) {
+        BOOST_LOG(warning) << "GetSmlPeers: refused a request from ["sv << net::addr_to_normalized_string(peer) << ']';
+        write_json_error(std::move(response), web::StatusCode::forbidden, "This route is available only on this machine");
+        return;
+      }
+      if (!authenticate(response, request)) return;
+
+      const auto token_range = request->header.equal_range(std::string { local_auth_token::header_name });
+      if (token_range.first == token_range.second ||
+          std::next(token_range.first) != token_range.second ||
+          !local_auth_token::matches(token_range.first->second)) {
+        BOOST_LOG(warning) << "GetSmlPeers: local token missing or wrong"sv;
+        write_json_error(std::move(response), web::StatusCode::forbidden, "The local token is required");
+        return;
+      }
+
+      nlohmann::json output {
+        { "status", true },
+        { "peers", nlohmann::json::parse(nvhttp::pairing::sml_peers_json()) },
+      };
+      send_response(response, output);
+    }
+
     void
     savePin(resp_https_t response, req_https_t request) {
       if (!check_content_type(response, request, "application/json")) return;
@@ -677,6 +790,9 @@ namespace confighttp::clients {
     server.resource["^/api/clients/list$"]["GET"] = listClients;
     server.resource["^/api/clients/list$"]["POST"] = saveClients;
     server.resource["^/api/clients/import$"]["POST"] = importClient;
+    // 0.2-09b: local panel pushes the pairing-password digest (loopback + token).
+    server.resource["^/api/sml/pairing-secret$"]["POST"] = setPairingSecret;
+    server.resource["^/api/sml/peers$"]["GET"] = getSmlPeers;
     server.resource["^/api/color-profiles$"]["GET"] = listColorProfiles;
     server.resource["^/api/clients/unpair$"]["POST"] = unpair;
     server.resource["^/api/clients/rename$"]["POST"] = renameClient;

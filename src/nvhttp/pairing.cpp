@@ -94,6 +94,37 @@ namespace nvhttp {
       std::string pkey;
     } conf_intern;
 
+    // 0.2-09b: certificate-exchange state. Only the SHA-256 of the pairing
+    // password is kept — never the password itself — and it lives in the core's
+    // own state file, not in sunshine.conf and not in any log line.
+    struct sml_pairing_t {
+      std::string hash_hex;     ///< empty: no password configured yet, refuse to pair
+      std::string device_name;  ///< this machine's name, reported to the peer
+    } sml_pairing;
+    std::mutex sml_pairing_mutex;
+
+    // Five consecutive wrong passwords from one address lock that address for
+    // 60 s. The lock is kept here, in the service, so it cannot be bypassed by
+    // reconnecting or by restarting the client.
+    struct sml_pair_limit_t {
+      int failures { 0 };
+      std::chrono::steady_clock::time_point locked_until {};
+    };
+    std::unordered_map<std::string, sml_pair_limit_t> sml_pair_limit;
+    std::mutex sml_pair_limit_mutex;
+
+    // Peers that paired into this machine. The core cannot create cards in the
+    // local panel, so it records the socket address it saw and the name the
+    // peer reported; the panel reads this list on its own refresh and adds the
+    // missing cards. Keyed by address, capped to keep the state file small.
+    struct sml_peer_t {
+      std::string ip;
+      std::string name;
+      std::int64_t at { 0 };
+    };
+    std::vector<sml_peer_t> sml_peers;
+    std::mutex sml_peers_mutex;
+
     struct pair_rate_limiter_t {
       std::unordered_map<std::string, std::pair<int, std::chrono::steady_clock::time_point>> attempts;
       std::mutex mutex;
@@ -206,6 +237,27 @@ namespace nvhttp {
       root.erase("root"s);
 
       root.put("root.uniqueid", http::unique_id);
+      {
+        std::lock_guard lock { sml_pairing_mutex };
+        if (!sml_pairing.hash_hex.empty()) {
+          root.put("root.sml_pairing_hash", sml_pairing.hash_hex);
+        }
+        if (!sml_pairing.device_name.empty()) {
+          root.put("root.sml_device_name", sml_pairing.device_name);
+        }
+      }
+      {
+        std::lock_guard lock { sml_peers_mutex };
+        pt::ptree peer_nodes;
+        for (const auto &peer : sml_peers) {
+          pt::ptree peer_node;
+          peer_node.put("ip"s, peer.ip);
+          peer_node.put("name"s, peer.name);
+          peer_node.put("at"s, peer.at);
+          peer_nodes.push_back(std::make_pair(""s, peer_node));
+        }
+        root.add_child("root.sml_peers"s, peer_nodes);
+      }
       pt::ptree named_cert_nodes;
       const auto serialize_devices = [&](const client_t &state) {
         for (const auto &named_cert : state.named_devices) {
@@ -521,6 +573,27 @@ namespace nvhttp {
       }
       http::unique_id = std::move(*unique_id_p);
 
+      {
+        std::lock_guard lock { sml_pairing_mutex };
+        sml_pairing.hash_hex = tree.get<std::string>("root.sml_pairing_hash", "");
+        sml_pairing.device_name = tree.get<std::string>("root.sml_device_name", "");
+      }
+      {
+        std::lock_guard lock { sml_peers_mutex };
+        sml_peers.clear();
+        if (tree.get_child_optional("root.sml_peers")) {
+          for (auto &[_, node] : tree.get_child("root.sml_peers")) {
+            sml_peer_t peer;
+            peer.ip = node.get<std::string>("ip", "");
+            peer.name = node.get<std::string>("name", "");
+            peer.at = node.get<std::int64_t>("at", 0);
+            if (!peer.ip.empty()) {
+              sml_peers.push_back(std::move(peer));
+            }
+          }
+        }
+      }
+
       auto root = tree.get_child("root");
       client_t client;
 
@@ -602,6 +675,222 @@ namespace nvhttp {
     void
     pair_http(resp_http_t response, req_http_t request) {
       pair_impl<web::HTTP>(std::move(response), std::move(request));
+    }
+
+    /**
+     * @brief 0.2-09b: stores the pairing-password digest pushed by the local
+     *        panel. Only a lowercase 64-character SHA-256 hex string is
+     *        accepted; the plaintext password never reaches the service.
+     * @return false when the digest is malformed or the state cannot be saved.
+     */
+    bool
+    set_sml_pairing_secret(const std::string &hash_hex, const std::string &device_name) {
+      if (hash_hex.size() != 64) {
+        return false;
+      }
+      for (const auto value : hash_hex) {
+        if (!((value >= '0' && value <= '9') || (value >= 'a' && value <= 'f'))) {
+          return false;
+        }
+      }
+      {
+        std::lock_guard lock { sml_pairing_mutex };
+        sml_pairing.hash_hex = hash_hex;
+        sml_pairing.device_name = device_name.substr(0, 64);
+      }
+      if (config::sunshine.flags[config::flag::FRESH_STATE]) {
+        return true;
+      }
+      return save_state();
+    }
+
+    /**
+     * @brief Certificate exchange between two SunMoonLink machines.
+     *
+     * Reached without a paired certificate (the HTTP server admits exactly
+     * POST /sml/pair for that reason), so the password carried in the body is
+     * the only authentication here. The peer address always comes from the
+     * socket, never from the body.
+     */
+    void
+    sml_pair_https(resp_https_t response, req_https_t request) {
+      const web::CaseInsensitiveMultimap json_headers {
+        { "Content-Type", "application/json" },
+        { "Cache-Control", "no-store" },
+      };
+      const auto peer_key = net::addr_to_normalized_string(request->remote_endpoint().address());
+      const auto now = std::chrono::steady_clock::now();
+
+      int retry_after = 0;
+      {
+        std::lock_guard lock { sml_pair_limit_mutex };
+        const auto entry = sml_pair_limit.find(peer_key);
+        if (entry != sml_pair_limit.end() && entry->second.locked_until > now) {
+          retry_after = static_cast<int>(std::chrono::duration_cast<std::chrono::seconds>(entry->second.locked_until - now).count()) + 1;
+        }
+      }
+      if (retry_after > 0) {
+        BOOST_LOG(warning) << "SMLPair: refused ["sv << peer_key << "], locked for another "sv << retry_after << 's';
+        nlohmann::json out;
+        out["error"] = "locked";
+        out["retry_after"] = retry_after;
+        response->write(web::StatusCode::too_many_requests, out.dump(), json_headers);
+        response->close_connection_after_response = true;
+        return;
+      }
+
+      std::string password, cert_pem, peer_name;
+      try {
+        std::stringstream body;
+        body << request->content.rdbuf();
+        const auto input = nlohmann::json::parse(body.str());
+        if (!input.is_object()) {
+          throw std::invalid_argument("body must be an object");
+        }
+        const auto password_it = input.find("password");
+        if (password_it == input.end() || !password_it->is_string()) {
+          throw std::invalid_argument("password must be a string");
+        }
+        password = password_it->get<std::string>();
+        if (password.size() > 64) {
+          throw std::invalid_argument("password must be at most 64 bytes");
+        }
+        const auto cert_it = input.find("cert");
+        if (cert_it == input.end() || !cert_it->is_string()) {
+          throw std::invalid_argument("cert must be a PEM certificate string");
+        }
+        cert_pem = cert_it->get<std::string>();
+        constexpr std::size_t max_cert_size { 16 * 1024 };
+        if (cert_pem.size() > max_cert_size) {
+          throw std::invalid_argument("cert must be at most 16 KB");
+        }
+        if (cert_pem.find("BEGIN CERTIFICATE") == std::string::npos) {
+          throw std::invalid_argument("cert is not a PEM certificate");
+        }
+        // A private key must never be accepted, even inside a valid-looking PEM.
+        if (cert_pem.find("PRIVATE KEY") != std::string::npos) {
+          throw std::invalid_argument("private keys are not accepted");
+        }
+        const auto name_it = input.find("name");
+        if (name_it != input.end() && name_it->is_string()) {
+          peer_name = name_it->get<std::string>().substr(0, 64);
+        }
+      }
+      catch (const std::exception &e) {
+        BOOST_LOG(warning) << "SMLPair: bad request from ["sv << peer_key << "]: "sv << e.what();
+        response->write(web::StatusCode::bad_request, R"({"error":"bad_request"})", json_headers);
+        response->close_connection_after_response = true;
+        return;
+      }
+
+      std::string stored_hash, device_name;
+      {
+        std::lock_guard lock { sml_pairing_mutex };
+        stored_hash = sml_pairing.hash_hex;
+        device_name = sml_pairing.device_name;
+      }
+      if (stored_hash.empty()) {
+        BOOST_LOG(warning) << "SMLPair: no pairing password configured yet, refused ["sv << peer_key << ']';
+        response->write(web::StatusCode::unauthorized, R"({"error":"no_secret"})", json_headers);
+        response->close_connection_after_response = true;
+        return;
+      }
+
+      const auto digest = crypto::hash(password);
+      std::string digest_hex;
+      digest_hex.reserve(64);
+      constexpr char hex[] = "0123456789abcdef";
+      for (const auto byte : digest) {
+        digest_hex += hex[byte >> 4];
+        digest_hex += hex[byte & 0x0F];
+      }
+      // Length-fixed comparison: every character is examined, so a wrong
+      // password never leaks how much of the digest matched.
+      unsigned difference = 0;
+      for (std::size_t i = 0; i < digest_hex.size(); ++i) {
+        difference |= static_cast<unsigned>(digest_hex[i] ^ stored_hash[i]);
+      }
+      if (difference != 0) {
+        {
+          std::lock_guard lock { sml_pair_limit_mutex };
+          auto &entry = sml_pair_limit[peer_key];
+          if (entry.locked_until <= now) {
+            ++entry.failures;
+            if (entry.failures >= 5) {
+              entry.failures = 0;
+              entry.locked_until = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+              BOOST_LOG(warning) << "SMLPair: five wrong passwords from ["sv << peer_key << "], locked for 60s"sv;
+            }
+          }
+        }
+        BOOST_LOG(warning) << "SMLPair: wrong password from ["sv << peer_key << ']';
+        response->write(web::StatusCode::unauthorized, R"({"error":"bad_password"})", json_headers);
+        response->close_connection_after_response = true;
+        return;
+      }
+
+      try {
+        auto parsed = crypto::x509(cert_pem);
+        if (!parsed) {
+          throw std::runtime_error("cert is not a PEM certificate");
+        }
+        auto canonical_cert = crypto::pem(parsed);
+        const std::string client_name = peer_name.empty() ? std::string { "SunMoonLink" } : peer_name;
+        const auto uuid = add_authorized_client(client_name, std::move(canonical_cert), client_family::record_t {});
+        // Same hot update as import/unpair: the next handshake sees the new cert.
+        reload_authorized_clients();
+        {
+          std::lock_guard lock { sml_pair_limit_mutex };
+          sml_pair_limit.erase(peer_key);
+        }
+        {
+          std::lock_guard lock { sml_peers_mutex };
+          const auto at = std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+          bool merged = false;
+          for (auto &peer : sml_peers) {
+            if (peer.ip == peer_key) {
+              peer.name = client_name;
+              peer.at = at;
+              merged = true;
+              break;
+            }
+          }
+          if (!merged) {
+            sml_peers.push_back({ peer_key, client_name, at });
+            constexpr std::size_t max_peers { 64 };
+            if (sml_peers.size() > max_peers) {
+              sml_peers.erase(sml_peers.begin());
+            }
+          }
+        }
+        save_state();
+        nlohmann::json out;
+        out["cert"] = conf_intern.servercert;
+        out["name"] = device_name.empty() ? std::string { "SunMoonLink" } : device_name;
+        response->write(web::StatusCode::ok, out.dump(), json_headers);
+        BOOST_LOG(info) << "SMLPair: accepted ["sv << peer_key << "] name="sv << client_name
+                        << " uuid="sv << masked_client_id(uuid);
+      }
+      catch (const std::exception &e) {
+        BOOST_LOG(warning) << "SMLPair: could not store the certificate from ["sv << peer_key << "]: "sv << e.what();
+        response->write(web::StatusCode::internal_server_error, R"({"error":"store_failed"})", json_headers);
+        response->close_connection_after_response = true;
+      }
+    }
+
+    /**
+     * @brief JSON array of peers that paired into this machine, for the local
+     *        panel to create missing device cards. Never exposed off-machine.
+     */
+    std::string
+    sml_peers_json() {
+      nlohmann::json out = nlohmann::json::array();
+      std::lock_guard lock { sml_peers_mutex };
+      for (const auto &peer : sml_peers) {
+        out.push_back({ { "ip", peer.ip }, { "name", peer.name }, { "at", peer.at } });
+      }
+      return out.dump();
     }
 
   }  // namespace pairing

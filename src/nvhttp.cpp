@@ -1232,7 +1232,20 @@ namespace nvhttp {
 
     https_server.identify = [](X509 *cert) { return pairing::client_uuid_for_cert(cert); };
 
+    // 0.2-09b: exactly one route may be served without a paired certificate —
+    // the certificate exchange. Comparison is byte-exact, so "/sml/pair/",
+    // "/SML/PAIR", percent-encoded or path-traversal variants never match.
+    https_server.allow_unpaired = [](const std::string &method, const std::string &path) {
+      return method == "POST" && path == "/sml/pair";
+    };
+
     https_server.on_verify_failed = [](resp_https_t resp, req_https_t req) {
+      // 0.2-09b: the refusal body keeps an empty query attribute — the path of a
+      // rejected request is never echoed back — and every refusal leaves one
+      // log line (event driven, no periodic sweep).
+      BOOST_LOG(warning) << "Pairing gate refused a request from ["sv
+                         << net::addr_to_normalized_string(req->remote_endpoint().address())
+                         << "] path="sv << req->path;
       pt::ptree tree;
       auto g = util::fail_guard([&]() {
         std::ostringstream data;
@@ -1243,7 +1256,7 @@ namespace nvhttp {
       });
 
       tree.put("root.<xmlattr>.status_code"s, 401);
-      tree.put("root.<xmlattr>.query"s, req->path);
+      tree.put("root.<xmlattr>.query"s, ""s);
       tree.put("root.<xmlattr>.status_message"s, "The client is not authorized. Certificate verification failed."s);
     };
 
@@ -1288,6 +1301,8 @@ namespace nvhttp {
       resp->write(web::StatusCode::ok, pem, headers);
     };
     https_server.resource["^/pair$"]["GET"] = pairing::pair_https;
+    // 0.2-09b: certificate exchange (password in the body, see pairing.cpp).
+    https_server.resource["^/sml/pair$"]["POST"] = pairing::sml_pair_https;
     https_server.resource["^/applist$"]["GET"] = apps::list;
     https_server.resource["^/api/v1/usb-forwarding$"]["GET"] =
       [&](resp_https_t resp, req_https_t req) {

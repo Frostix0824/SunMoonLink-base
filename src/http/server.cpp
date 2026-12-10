@@ -164,6 +164,10 @@ namespace web::detail {
     Dispatch dispatch;
     std::function<int(SSL *)> verify;
     std::function<std::string(X509 *)> identity;
+    // 0.2-09b: exact-match admission for certificate exchange. Only a request
+    // whose method and path both match this predicate skips paired-certificate
+    // verification; every other request takes the unchanged verify_peer() path.
+    std::function<bool(const std::string &, const std::string &)> allow_unpaired;
     std::function<void(std::shared_ptr<Request>, const error_code &)> on_error;
     net::io_context io;
     ssl::context tls { ssl::context::tls_server };
@@ -284,6 +288,17 @@ namespace web::detail {
     verify_peer() {
       if constexpr (Tls) {
         if (owner->verify && !owner->verify(stream.native_handle())) return false;
+        cache_peer_identity();
+        if (owner->verify && owner->identity && client_uuid.empty()) return false;
+      }
+      return true;
+    }
+    // Reads the peer certificate and its UUID/digest without admitting or
+    // rejecting anything. Used by the certificate-exchange route, which does
+    // its own authentication from the request body.
+    void
+    cache_peer_identity() {
+      if constexpr (Tls) {
         client_uuid.clear();
         certificate_sha256.clear();
         std::unique_ptr<X509, decltype(&X509_free)> cert(
@@ -305,9 +320,7 @@ namespace web::detail {
             }
           }
         }
-        if (owner->verify && owner->identity && client_uuid.empty()) return false;
       }
-      return true;
     }
     // Own the session in the coroutine frame, rather than capturing a raw
     // this pointer or the short-lived closure of a coroutine lambda.
@@ -327,10 +340,9 @@ namespace web::detail {
             self->close(ec);
             co_return;
           }
-          if (!self->verify_peer()) {
-            self->deliver(false);
-            co_return;
-          }
+          // 0.2-09b: the admission decision needs the request path, so it moved
+          // to after the header is read (see unpaired_route below). The TLS
+          // layer already accepts any certificate; the gate is per request.
         }
       }
       self->request = std::make_shared<Request>();
@@ -352,6 +364,55 @@ namespace web::detail {
         self->reject(413);
         co_return;
       }
+
+      // Method and path are known as soon as the header is in, which is what
+      // makes a per-route admission decision possible.
+      const auto &message = self->parser->get();
+      self->request->method = message.method_string();
+      const std::string target(message.target());
+      if (target.empty() || target.front() != '/' || target.find('#') != std::string::npos) {
+        self->reject(400);
+        co_return;
+      }
+      const auto query = target.find('?');
+      self->request->path = target.substr(0, query);
+      self->request->query_string = query == std::string::npos ? "" : target.substr(query + 1);
+      self->request->version = message.version();
+      self->request->http_version = message.version() == 10 ? "1.0" : "1.1";
+      self->request->keep_alive = message.keep_alive();
+
+      // 0.2-09b: exactly one (method, path) pair may skip paired-certificate
+      // verification so a not-yet-paired machine can exchange certificates.
+      // It gets its own header/body budget (8 KB / 16 KB); every other request
+      // takes the unchanged verify_peer() path and the shared limits.
+      bool unpaired_route = false;
+      if constexpr (Tls) {
+        unpaired_route = self->owner->allow_unpaired && self->owner->allow_unpaired(self->request->method, self->request->path);
+      }
+      if (unpaired_route) {
+        constexpr std::size_t exchange_header_limit = 8 * 1024;
+        constexpr std::size_t exchange_body_limit = 16 * 1024;
+        if (header_bytes > exchange_header_limit) {
+          self->reject(431);
+          co_return;
+        }
+        if (self->parser->content_length() && *self->parser->content_length() > exchange_body_limit) {
+          self->reject(413);
+          co_return;
+        }
+        self->cache_peer_identity();
+        self->request->client_uuid = self->client_uuid;
+        self->request->certificate_sha256 = self->certificate_sha256;
+      }
+      else if constexpr (Tls) {
+        if (self->owner->verify && !self->verify_peer()) {
+          self->deliver(false);
+          co_return;
+        }
+        self->request->client_uuid = self->client_uuid;
+        self->request->certificate_sha256 = self->certificate_sha256;
+      }
+
       self->parser->body_limit(limit - header_bytes);
       self->request->header_read_time = std::chrono::system_clock::now();
       const auto expect = self->parser->get()[http::field::expect];
@@ -374,25 +435,14 @@ namespace web::detail {
         self->parse_error(ec);
         co_return;
       }
-      const auto &message = self->parser->get();
-      self->request->method = message.method_string();
-      const std::string target(message.target());
-      if (target.empty() || target.front() != '/' || target.find('#') != std::string::npos) {
-        self->reject(400);
-        co_return;
-      }
-      const auto query = target.find('?');
-      self->request->path = target.substr(0, query);
-      self->request->query_string = query == std::string::npos ? "" : target.substr(query + 1);
-      self->request->version = message.version();
-      self->request->http_version = message.version() == 10 ? "1.0" : "1.1";
-      self->request->keep_alive = message.keep_alive();
       self->request->content.str(message.body());
       for (const auto &field : message) self->request->header.emplace(field.name_string(), field.value());
       // A paired certificate may have been revoked since the TLS handshake.
       // Reuse the current pairing policy before admitting any new request.
+      // The certificate-exchange route authenticated from its own body and is
+      // not subject to this check.
       if constexpr (Tls) {
-        if (self->owner->verify) {
+        if (self->owner->verify && !unpaired_route) {
           if (!self->verify_peer()) {
             self->request->client_uuid.clear();
             self->deliver(false);
@@ -618,6 +668,7 @@ namespace web::detail {
   void
   ServerRuntime::start(ServerConfig config, Dispatch dispatch, std::function<void(unsigned short)> ready,
     std::function<int(SSL *)> verify, std::function<std::string(X509 *)> identity,
+    std::function<bool(const std::string &, const std::string &)> allow_unpaired,
     std::function<void(std::shared_ptr<Request>, const error_code &)> on_error) {
     {
       std::lock_guard lock(impl->setup_mutex);
@@ -631,6 +682,7 @@ namespace web::detail {
       impl->dispatch = std::move(dispatch);
       impl->verify = std::move(verify);
       impl->identity = std::move(identity);
+      impl->allow_unpaired = std::move(allow_unpaired);
       impl->on_error = std::move(on_error);
       if (impl->tls_enabled) {
         if (impl->verify && !impl->ca.empty()) throw std::invalid_argument("Choose paired certificate verification or CA validation");

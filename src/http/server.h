@@ -100,6 +100,7 @@ namespace web {
       void
       start(ServerConfig config, Dispatch dispatch, std::function<void(unsigned short)> ready,
         std::function<int(SSL *)> verify, std::function<std::string(X509 *)> identity,
+        std::function<bool(const std::string &, const std::string &)> allow_unpaired,
         std::function<void(std::shared_ptr<Request>, const error_code &)> on_error);
       void
       stop();
@@ -141,6 +142,10 @@ namespace web {
     // rejection. Verification and identity still happen before any route.
     std::function<int(SSL *)> verify;
     std::function<std::string(X509 *)> identify;
+    // 0.2-09b: exact (method, path) pairs served without a paired certificate.
+    // Only the certificate-exchange route uses this; everything else keeps the
+    // verify/identify gate above.
+    std::function<bool(const std::string &, const std::string &)> allow_unpaired;
     Handler on_verify_failed;
     explicit Server(const std::string &cert = "", const std::string &key = "", const std::string &ca = ""):
         runtime(!std::is_same_v<Transport, HTTP>, cert, key, ca) {}
@@ -182,7 +187,7 @@ namespace web {
             response->write(StatusCode::internal_server_error, R"({"error":"Request handler failed"})", { { "Content-Type", "application/json" } });
         }
       };
-      runtime.start(config, std::move(dispatch), std::move(ready), verify, identify, on_error);
+      runtime.start(config, std::move(dispatch), std::move(ready), verify, identify, allow_unpaired, on_error);
     }
     void
     stop() { runtime.stop(); }

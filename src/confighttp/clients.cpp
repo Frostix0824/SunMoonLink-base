@@ -238,6 +238,9 @@ namespace confighttp::clients {
         // entry whatever line endings or wrapping its PEM arrived with.
         auto canonical_cert = crypto::pem(parsed);
         output["uuid"] = nvhttp::pairing::add_authorized_client(name, std::move(canonical_cert), client_family::record_t {});
+        // Hot-rebuild the TLS client-trust chain so the imported certificate is
+        // accepted on the very next handshake, without restarting the service.
+        nvhttp::pairing::reload_authorized_clients();
         output["status"] = true;
       }
       catch (const std::exception &e) {

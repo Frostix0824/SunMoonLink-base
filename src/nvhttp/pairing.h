@@ -28,6 +28,18 @@ namespace nvhttp::pairing {
   std::string
   add_authorized_client(const std::string &name, std::string &&cert, client_family::record_t family);
 
+  /**
+   * @brief Rebuilds the runtime TLS client-trust chain from the in-memory
+   *        client list (enabled entries only).
+   *
+   * Used after a trust-list change that does not go through the pairing
+   * handshake (POST /api/clients/import, enable/disable, unpair, erase-all).
+   * The TLS verify callback reads this chain on every new handshake, so the
+   * change takes effect immediately without restarting the service.
+   */
+  void
+  reload_authorized_clients();
+
   void
   load_state();
 

@@ -468,6 +468,23 @@ namespace nvhttp {
       return uuid;
     }
 
+    // Rebuild the runtime TLS client-trust chain from client_root. The TLS
+    // verify callback (verify_client_certificate) reads cert_chain on every new
+    // handshake, so callers that change the trust list outside the pairing
+    // handshake (import / enable-disable / unpair / erase) invoke this to make
+    // the change effective immediately. Callers must not hold client_state_mutex
+    // when calling; this helper takes it itself.
+    void
+    reload_authorized_clients() {
+      std::unique_lock<std::shared_mutex> lock(client_state_mutex);
+      cert_chain.clear();
+      for (const auto &client : client_root.named_devices) {
+        if (client.enabled) {
+          cert_chain.add(crypto::x509(client.cert));
+        }
+      }
+    }
+
     void
     load_state() {
       std::lock_guard mutation_lock { client_mutation_mutex };
@@ -490,9 +507,9 @@ namespace nvhttp {
         http::unique_id = uuid_util::uuid_t::generate().string();
         {
           std::unique_lock<std::shared_mutex> ul(client_state_mutex);
-          cert_chain.clear();
           client_root = client_t {};
         }
+        reload_authorized_clients();
         save_state(false);
         return;
       }
@@ -542,12 +559,9 @@ namespace nvhttp {
 
       {
         std::unique_lock<std::shared_mutex> ul(client_state_mutex);
-        cert_chain.clear();
-        for (auto &named_cert : client.named_devices) {
-          if (named_cert.enabled) cert_chain.add(crypto::x509(named_cert.cert));
-        }
         client_root = std::move(client);
       }
+      reload_authorized_clients();
     }
 
     std::string
@@ -946,8 +960,8 @@ namespace nvhttp {
     {
       std::unique_lock<std::shared_mutex> ul(client_state_mutex);
       client_root = client_t {};
-      cert_chain.clear();
     }
+    pairing::reload_authorized_clients();
     save_state();
   }
 
@@ -970,7 +984,9 @@ namespace nvhttp {
     }
 
     save_state();
-    pairing::load_state();
+    // Rebuild the TLS chain from the updated in-memory list. save_state() above
+    // already persisted the same content, so a full state-file re-read is unnecessary.
+    pairing::reload_authorized_clients();
     return removed;
   }
 
@@ -985,22 +1001,23 @@ namespace nvhttp {
   bool
   set_client_enabled(const std::string &uuid, bool enabled) {
     std::lock_guard mutation_lock { client_mutation_mutex };
-    std::unique_lock lock { client_state_mutex };
-    auto found = std::find_if(client_root.named_devices.begin(), client_root.named_devices.end(), [&](const auto &client) {
-      return client.uuid == uuid;
-    });
-    if (found == client_root.named_devices.end()) return false;
-    const bool previous = found->enabled;
-    found->enabled = enabled;
-    // Readers must not observe a permission change until it is persisted.
-    if (!config::sunshine.flags[config::flag::FRESH_STATE] && !save_state(true, &client_root)) {
-      found->enabled = previous;
-      return false;
+    {
+      std::unique_lock lock { client_state_mutex };
+      auto found = std::find_if(client_root.named_devices.begin(), client_root.named_devices.end(), [&](const auto &client) {
+        return client.uuid == uuid;
+      });
+      if (found == client_root.named_devices.end()) return false;
+      const bool previous = found->enabled;
+      found->enabled = enabled;
+      // Readers must not observe a permission change until it is persisted.
+      if (!config::sunshine.flags[config::flag::FRESH_STATE] && !save_state(true, &client_root)) {
+        found->enabled = previous;
+        return false;
+      }
     }
-    cert_chain.clear();
-    for (const auto &client : client_root.named_devices) {
-      if (client.enabled) cert_chain.add(crypto::x509(client.cert));
-    }
+    // The lock above is released before rebuilding; reload_authorized_clients()
+    // takes client_state_mutex itself.
+    pairing::reload_authorized_clients();
     return true;
   }
 

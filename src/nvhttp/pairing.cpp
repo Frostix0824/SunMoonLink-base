@@ -265,39 +265,6 @@ namespace nvhttp {
       return true;
     }
 
-    void
-    add_authorized_client(const std::string &name, std::string &&cert, client_family::record_t family) {
-      std::lock_guard mutation_lock { client_mutation_mutex };
-      named_cert_t named_cert;
-      named_cert.name = name;
-      named_cert.cert = std::move(cert);
-      named_cert.uuid = uuid_util::uuid_t::generate().string();
-      named_cert.family = std::move(family);
-      {
-        std::unique_lock<std::shared_mutex> ul(client_state_mutex);
-        // A client that pairs again with the certificate it already has is the same device: it keeps its entry and its UUID
-        // (the per-client settings and the session history are keyed by it) and takes the name and family of the new pairing.
-        // Before this, every re-pairing added an entry with the same certificate, which no client could tell apart.
-        const auto same_cert = std::find_if(client_root.named_devices.begin(), client_root.named_devices.end(), [&](const auto &existing) {
-          return existing.cert == named_cert.cert;
-        });
-        if (same_cert != client_root.named_devices.end()) {
-          BOOST_LOG(info) << "Client paired again with its certificate; keeping its entry [client="sv << masked_client_id(same_cert->uuid) << ']';
-          same_cert->name = named_cert.name;
-          if (named_cert.family.family != client_family::family_e::unknown) {
-            same_cert->family = std::move(named_cert.family);
-          }
-        }
-        else {
-          client_root.named_devices.emplace_back(std::move(named_cert));
-        }
-      }
-
-      if (!config::sunshine.flags[config::flag::FRESH_STATE]) {
-        save_state();
-      }
-    }
-
     template <class T>
     void
     pair_impl(std::shared_ptr<typename web::ServerBase<T>::Response> response, std::shared_ptr<typename web::ServerBase<T>::Request> request) {
@@ -462,6 +429,43 @@ namespace nvhttp {
     set_credentials(const std::string &pkey, const std::string &cert) {
       conf_intern.pkey = pkey;
       conf_intern.servercert = cert;
+    }
+
+    std::string
+    add_authorized_client(const std::string &name, std::string &&cert, client_family::record_t family) {
+      std::lock_guard mutation_lock { client_mutation_mutex };
+      named_cert_t named_cert;
+      named_cert.name = name;
+      named_cert.cert = std::move(cert);
+      named_cert.uuid = uuid_util::uuid_t::generate().string();
+      named_cert.family = std::move(family);
+      // A client that presents the certificate it already has is the same device: it keeps its entry and its UUID
+      // (the per-client settings and the session history are keyed by it) and takes the name and family of the new pairing.
+      // Before this, every re-pairing added an entry with the same certificate, which no client could tell apart.
+      std::string uuid;
+      {
+        std::unique_lock<std::shared_mutex> ul(client_state_mutex);
+        const auto same_cert = std::find_if(client_root.named_devices.begin(), client_root.named_devices.end(), [&](const auto &existing) {
+          return existing.cert == named_cert.cert;
+        });
+        if (same_cert != client_root.named_devices.end()) {
+          BOOST_LOG(info) << "Client paired again with its certificate; keeping its entry [client="sv << masked_client_id(same_cert->uuid) << ']';
+          same_cert->name = named_cert.name;
+          if (named_cert.family.family != client_family::family_e::unknown) {
+            same_cert->family = std::move(named_cert.family);
+          }
+          uuid = same_cert->uuid;
+        }
+        else {
+          client_root.named_devices.emplace_back(std::move(named_cert));
+          uuid = client_root.named_devices.back().uuid;
+        }
+      }
+
+      if (!config::sunshine.flags[config::flag::FRESH_STATE]) {
+        save_state();
+      }
+      return uuid;
     }
 
     void
@@ -760,7 +764,7 @@ namespace nvhttp {
 
       client.family_observation.now = client_family::unix_now();
       auto family = client_family::merge({}, client.family_observation);
-      add_authorized_client(client.name, std::move(client.cert), std::move(family));
+      pairing::add_authorized_client(client.name, std::move(client.cert), std::move(family));
     }
     else {
       tree.put("root.paired", 0);
@@ -855,7 +859,7 @@ namespace nvhttp {
 
   void
   add_paired_client_for_test(const std::string &name, std::string cert, client_family::record_t family) {
-    add_authorized_client(name, std::move(cert), std::move(family));
+    pairing::add_authorized_client(name, std::move(cert), std::move(family));
   }
 #endif
 

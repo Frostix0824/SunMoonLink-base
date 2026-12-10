@@ -5,6 +5,7 @@
 
 #include <openssl/x509.h>
 
+#include "src/client_family.h"
 #include "src/nvhttp.h"
 
 namespace nvhttp::pairing {
@@ -16,6 +17,16 @@ namespace nvhttp::pairing {
 
   void
   set_credentials(const std::string &pkey, const std::string &cert);
+
+  /**
+   * @brief Adds a client certificate to the trust list, or keeps the entry a
+   * certificate already there has, and returns that entry's UUID.
+   *
+   * The entry keeps its UUID and its per-client settings when the certificate
+   * is already paired; only the name and the family observation are updated.
+   */
+  std::string
+  add_authorized_client(const std::string &name, std::string &&cert, client_family::record_t family);
 
   void
   load_state();

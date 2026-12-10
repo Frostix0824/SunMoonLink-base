@@ -10,6 +10,7 @@
 #include "src/config.h"
 #include "src/confighttp/auth.h"
 #include "src/confighttp/common.h"
+#include "src/confighttp/local_auth_token.h"
 #include "src/confighttp/pairing.h"
 #include "src/crypto.h"
 #include "src/display_device/color_profile.h"
@@ -17,6 +18,7 @@
 #include "src/logging.h"
 #include "src/network.h"
 #include "src/nvhttp.h"
+#include "src/nvhttp/pairing.h"
 #include "src/process.h"
 #include "src/public_address.h"
 #include "src/rtsp.h"
@@ -27,6 +29,7 @@
 #include <cctype>
 #include <cmath>
 #include <filesystem>
+#include <iterator>
 #include <set>
 #include <sstream>
 #ifdef _WIN32
@@ -146,6 +149,99 @@ namespace confighttp::clients {
       }
       catch (const std::exception &e) {
         BOOST_LOG(warning) << "SaveClients: "sv << e.what();
+        output["error"] = e.what();
+      }
+
+      send_response(response, output);
+    }
+
+    /**
+     * POST /api/clients/import: adds one client certificate to this host's
+     * trust list.
+     *
+     * A paired certificate is the whole of a client's identity here, so this
+     * route is reachable only from this machine. The local token is issued to
+     * this machine's panel and means nothing elsewhere; the peer address and
+     * the forwarding headers are checked as well, because a reverse proxy on
+     * this machine keeps a loopback peer address while it forwards a request
+     * from another machine.
+     */
+    void
+    importClient(resp_https_t response, req_https_t request) {
+      if (!check_content_type(response, request, "application/json")) return;
+
+      // The local token is issued to this machine's panel and means nothing elsewhere; the peer address and the forwarding headers are checked as well, because a reverse proxy on
+      // this machine keeps a loopback peer address while it forwards a request from another machine. The network layer answers first, so a remote caller never learns whether its
+      // credentials would have passed.
+      const auto peer = request->remote_endpoint().address();
+      const bool forwarded = request->header.find("x-forwarded-for") != request->header.end() ||
+                             request->header.find("forwarded") != request->header.end() ||
+                             request->header.find("x-real-ip") != request->header.end();
+      if (!peer.is_loopback() || forwarded) {
+        BOOST_LOG(warning) << "ImportClient: refused a request from ["sv << net::addr_to_normalized_string(peer) << ']';
+        write_json_error(std::move(response), web::StatusCode::forbidden, "The import route is available only on this machine");
+        return;
+      }
+
+      if (!authenticate(response, request)) return;
+
+      print_req(request);
+
+      const auto token_range = request->header.equal_range(std::string { local_auth_token::header_name });
+      if (token_range.first == token_range.second ||
+          std::next(token_range.first) != token_range.second ||
+          !local_auth_token::matches(token_range.first->second)) {
+        BOOST_LOG(warning) << "ImportClient: local token missing or wrong"sv;
+        write_json_error(std::move(response), web::StatusCode::forbidden, "The local token is required");
+        return;
+      }
+
+      nlohmann::json output {
+        { "status", false },
+      };
+
+      try {
+        std::stringstream body;
+        body << request->content.rdbuf();
+        const auto input = nlohmann::json::parse(body.str());
+        if (!input.is_object()) {
+          throw std::invalid_argument("name and cert are required");
+        }
+
+        std::string name { "SunMoonLink" };
+        if (const auto name_it = input.find("name"); name_it != input.end()) {
+          if (!name_it->is_string()) {
+            throw std::invalid_argument("name must be a string of at most 256 bytes");
+          }
+          name = name_it->get<std::string>();
+          if (name.size() > 256) {
+            throw std::invalid_argument("name must be a string of at most 256 bytes");
+          }
+        }
+
+        const auto cert_it = input.find("cert");
+        if (cert_it == input.end() || !cert_it->is_string()) {
+          throw std::invalid_argument("cert must be a PEM certificate string");
+        }
+        const auto cert = cert_it->get<std::string>();
+        constexpr std::size_t max_cert_size { 8 * 1024 };
+        if (cert.size() > max_cert_size) {
+          throw std::invalid_argument("cert must be at most 8 KB");
+        }
+
+        auto parsed = crypto::x509(cert);
+        if (!parsed) {
+          throw std::invalid_argument("cert is not a PEM certificate");
+        }
+
+        // Store the canonical PEM encoding, so the same certificate is one
+        // entry whatever line endings or wrapping its PEM arrived with.
+        auto canonical_cert = crypto::pem(parsed);
+        output["uuid"] = nvhttp::pairing::add_authorized_client(name, std::move(canonical_cert), client_family::record_t {});
+        output["status"] = true;
+      }
+      catch (const std::exception &e) {
+        BOOST_LOG(warning) << "ImportClient: "sv << e.what();
         output["error"] = e.what();
       }
 
@@ -577,6 +673,7 @@ namespace confighttp::clients {
     server.resource["^/api/clients/unpair-all$"]["POST"] = unpairAll;
     server.resource["^/api/clients/list$"]["GET"] = listClients;
     server.resource["^/api/clients/list$"]["POST"] = saveClients;
+    server.resource["^/api/clients/import$"]["POST"] = importClient;
     server.resource["^/api/color-profiles$"]["GET"] = listColorProfiles;
     server.resource["^/api/clients/unpair$"]["POST"] = unpair;
     server.resource["^/api/clients/rename$"]["POST"] = renameClient;

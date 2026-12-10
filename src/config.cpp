@@ -613,6 +613,7 @@ namespace config {
     "",  // client_fingerprint_rules_url: SML base patch — no remote rules source baked in
     {},  // client_fingerprint_rules_certificate (empty uses the pinned built-in certificate)
     24,  // client_fingerprint_rules_refresh_hours
+    {},  // sml_client_cert: empty by default; the installer/app writes the absolute client.crt path
   };
 
   input_t input {
@@ -1546,6 +1547,10 @@ namespace config {
     else {
       BOOST_LOG(warning) << "Ignoring invalid usb_forwarding_port: expected 0 or 1024-65535";
     }
+
+    // 0.2-02: read-only client-cert outlet path. Kept as a plain string (not path_f) so an
+    // unset value stays empty instead of being resolved against the config/appdata directory.
+    string_f(vars, "sml_client_cert", nvhttp.sml_client_cert);
 
     // Must be run after "file_state"
     config::sunshine.credentials_file = config::nvhttp.file_state;

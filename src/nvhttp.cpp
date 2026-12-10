@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <memory>
 #include <shared_mutex>
@@ -1248,6 +1249,44 @@ namespace nvhttp {
 
     https_server.default_resource["GET"] = not_found<SunshineHTTPS>;
     https_server.resource["^/serverinfo$"]["GET"] = serverinfo<SunshineHTTPS>;
+    // 0.2-02: read-only outlet for this host's own client.crt (public key PEM).
+    // No token is needed (the cert is public), but the caller must be a paired client:
+    // the TLS layer only relaxes chain verification for the pairing handshake, so the
+    // handler checks the cached peer uuid explicitly (same pattern as the USB route).
+    // Only the file named by sml_client_cert is ever read; the private key is never touched.
+    // Missing config / missing file / empty file all answer 404, never 500.
+    https_server.resource["^/sml/client-cert$"]["GET"] =
+      [&is_client_paired](resp_https_t resp, req_https_t req) {
+      const web::CaseInsensitiveMultimap json_headers {
+        { "Content-Type", "application/json" },
+        { "Cache-Control", "no-store" },
+      };
+      if (!is_client_paired(get_client_cert_uuid_from_request(req))) {
+        resp->write(web::StatusCode::unauthorized, "{\"error\":\"pairing_required\"}", json_headers);
+        return;
+      }
+      const web::CaseInsensitiveMultimap headers {
+        { "Content-Type", "text/plain; charset=utf-8" },
+        { "Cache-Control", "no-store" },
+      };
+      const std::string &cert_path = config::nvhttp.sml_client_cert;
+      if (cert_path.empty()) {
+        resp->write(web::StatusCode::not_found, "sml_client_cert is not configured", headers);
+        return;
+      }
+      std::ifstream in(cert_path, std::ios::binary);
+      if (!in) {
+        BOOST_LOG(warning) << "SmlClientCert: file not readable: "sv << cert_path;
+        resp->write(web::StatusCode::not_found, "client certificate not found", headers);
+        return;
+      }
+      std::string pem((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+      if (pem.empty()) {
+        resp->write(web::StatusCode::not_found, "client certificate is empty", headers);
+        return;
+      }
+      resp->write(web::StatusCode::ok, pem, headers);
+    };
     https_server.resource["^/pair$"]["GET"] = pairing::pair_https;
     https_server.resource["^/applist$"]["GET"] = apps::list;
     https_server.resource["^/api/v1/usb-forwarding$"]["GET"] =

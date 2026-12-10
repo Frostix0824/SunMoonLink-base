@@ -216,6 +216,11 @@ namespace config {
     std::string client_fingerprint_rules_url;
     std::string client_fingerprint_rules_certificate;
     int client_fingerprint_rules_refresh_hours;
+
+    // 0.2-02: absolute path to this machine's client.crt (public cert only).
+    // Served read-only at GET /sml/client-cert on the client-facing port (47984).
+    // Empty = route returns 404. The base core must not hardcode %LOCALAPPDATA%\SunMoonLink.
+    std::string sml_client_cert;
   };
 
   struct input_t {

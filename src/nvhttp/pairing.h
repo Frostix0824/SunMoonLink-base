@@ -77,4 +77,16 @@ namespace nvhttp::pairing {
   std::string
   sml_peers_json();
 
+  /**
+   * @brief 0.2-11: drop the peer record of a device that was just removed
+   *        from this host's trust list.
+   *
+   * The local panel creates the missing cards from this list, so a stale
+   * record would bring a deleted card back on the next refresh. Matched by
+   * reported name or by the socket address the peer paired from; an empty
+   * value never matches.
+   */
+  void
+  forget_sml_peer(const std::string &name, const std::string &ip);
+
 }  // namespace nvhttp::pairing

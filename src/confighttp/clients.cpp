@@ -364,6 +364,117 @@ namespace confighttp::clients {
       send_response(response, output);
     }
 
+    /**
+     * @brief 0.2-11: takes one client certificate off this host's trust list.
+     *
+     * Same gate as the certificate import: this machine only (loopback peer,
+     * no forwarding headers) plus the local token. The trust chain is rebuilt
+     * by unpair_client() -> reload_authorized_clients(), so the peer's next
+     * handshake is refused without restarting the service. The peer record the
+     * local panel builds cards from is dropped as well, otherwise the next
+     * refresh would put the deleted card back.
+     */
+    void
+    removeClient(resp_https_t response, req_https_t request) {
+      if (!check_content_type(response, request, "application/json")) return;
+
+      const auto peer = request->remote_endpoint().address();
+      const bool forwarded = request->header.find("x-forwarded-for") != request->header.end() ||
+                             request->header.find("forwarded") != request->header.end() ||
+                             request->header.find("x-real-ip") != request->header.end();
+      if (!peer.is_loopback() || forwarded) {
+        BOOST_LOG(warning) << "RemoveClient: refused a request from ["sv << net::addr_to_normalized_string(peer) << ']';
+        write_json_error(std::move(response), web::StatusCode::forbidden, "The remove route is available only on this machine");
+        return;
+      }
+
+      if (!authenticate(response, request)) return;
+
+      print_req(request);
+
+      const auto token_range = request->header.equal_range(std::string { local_auth_token::header_name });
+      if (token_range.first == token_range.second ||
+          std::next(token_range.first) != token_range.second ||
+          !local_auth_token::matches(token_range.first->second)) {
+        BOOST_LOG(warning) << "RemoveClient: local token missing or wrong"sv;
+        write_json_error(std::move(response), web::StatusCode::forbidden, "The local token is required");
+        return;
+      }
+
+      nlohmann::json output {
+        { "status", false },
+      };
+
+      try {
+        std::stringstream body;
+        body << request->content.rdbuf();
+        constexpr std::size_t max_body_size { 1024 };
+        const auto body_text = body.str();
+        if (body_text.size() > max_body_size) {
+          throw std::invalid_argument("request body is too large");
+        }
+        const auto input = nlohmann::json::parse(body_text);
+        if (!input.is_object()) {
+          throw std::invalid_argument("uuid or name is required");
+        }
+
+        std::string uuid = input.value("uuid", std::string {});
+        std::string name = input.value("name", std::string {});
+        const std::string ip = input.value("ip", std::string {});
+        if (uuid.size() > 64) {
+          throw std::invalid_argument("uuid must be at most 64 bytes");
+        }
+        if (name.size() > 256) {
+          throw std::invalid_argument("name must be at most 256 bytes");
+        }
+        if (ip.size() > 64) {
+          throw std::invalid_argument("ip must be at most 64 bytes");
+        }
+
+        const auto known = nvhttp::get_all_clients();
+        if (uuid.empty()) {
+          if (name.empty()) {
+            throw std::invalid_argument("uuid or name is required");
+          }
+          const auto match = std::find_if(known.begin(), known.end(), [&](const auto &client) {
+            return client.is_object() && client.value("name", std::string {}) == name;
+          });
+          if (match == known.end()) {
+            output["error"] = "client not found";
+            send_response(response, output);
+            return;
+          }
+          uuid = match->value("uuid", std::string {});
+        }
+        else {
+          const auto match = std::find_if(known.begin(), known.end(), [&](const auto &client) {
+            return client.is_object() && client.value("uuid", std::string {}) == uuid;
+          });
+          if (match != known.end()) {
+            name = match->value("name", std::string {});
+          }
+        }
+
+        const bool removed = nvhttp::unpair_client(uuid);
+        if (removed) {
+          rtsp_stream::terminate_client_sessions(uuid);
+          nvhttp::pairing::forget_sml_peer(name, ip);
+          BOOST_LOG(info) << "RemoveClient: removed [name="sv << name.c_str() << ']';
+        }
+        output["uuid"] = uuid;
+        output["status"] = removed;
+        if (!removed) {
+          output["error"] = "client not found";
+        }
+      }
+      catch (const std::exception &e) {
+        BOOST_LOG(warning) << "RemoveClient: "sv << e.what();
+        output["error"] = e.what();
+      }
+
+      send_response(response, output);
+    }
+
     void
     savePin(resp_https_t response, req_https_t request) {
       if (!check_content_type(response, request, "application/json")) return;
@@ -790,6 +901,9 @@ namespace confighttp::clients {
     server.resource["^/api/clients/list$"]["GET"] = listClients;
     server.resource["^/api/clients/list$"]["POST"] = saveClients;
     server.resource["^/api/clients/import$"]["POST"] = importClient;
+    // 0.2-11: local panel deletes one device; the peer's certificate leaves this
+    // host's trust list and its next handshake is refused (loopback + token).
+    server.resource["^/api/clients/remove$"]["POST"] = removeClient;
     // 0.2-09b: local panel pushes the pairing-password digest (loopback + token).
     server.resource["^/api/sml/pairing-secret$"]["POST"] = setPairingSecret;
     server.resource["^/api/sml/peers$"]["GET"] = getSmlPeers;

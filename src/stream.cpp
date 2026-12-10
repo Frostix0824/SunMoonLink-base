@@ -75,6 +75,7 @@ extern "C" {
 #include "rtsp.h"
 #include "src/log_text.h"
 #include "stream.h"
+#include "sml/session_control.h"
 #include "streaming/broadcast_send.h"
 #include "streaming/display_recovery.h"
 #include "streaming/dynamic_param_protocol.h"
@@ -2599,6 +2600,9 @@ namespace stream {
             clipboard_bridge::bridge_t::instance().session_stopped(session->launch_session_id);
             text_context::bridge_t::instance().session_stopped(session->launch_session_id);
             cursor_channel::remove_session(session->launch_session_id);
+            // 0.2-11: a session that ends gives the control token back. This is
+            // the disconnect event itself — no timer, no client polling.
+            sml::session_control::forget_session(session->client_cert_uuid);
             pos = server->_sessions->erase(pos);
 
             if (session->control.peer) {

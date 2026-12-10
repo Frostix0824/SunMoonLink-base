@@ -209,6 +209,9 @@ set(SUNSHINE_HOST_SOURCES
     src/nvhttp/preset_pin.cpp
     src/nvhttp/sessions.cpp src/nvhttp/sessions.h
 
+    # src/sml（0.2-11：单控制者令牌；SunMoonLink 自己的对端接口用）
+    src/sml/session_control.cpp src/sml/session_control.h
+
     # src/streaming
     src/streaming/abr.cpp src/streaming/abr.h
     src/streaming/bitrate.cpp src/streaming/bitrate.h

@@ -893,6 +893,31 @@ namespace nvhttp {
       return out.dump();
     }
 
+    void
+    forget_sml_peer(const std::string &name, const std::string &ip) {
+      if (name.empty() && ip.empty()) {
+        return;
+      }
+      std::size_t dropped = 0;
+      {
+        std::lock_guard lock { sml_peers_mutex };
+        const auto before = sml_peers.size();
+        sml_peers.erase(
+          std::remove_if(sml_peers.begin(), sml_peers.end(), [&](const sml_peer_t &peer) {
+            return (!name.empty() && peer.name == name) || (!ip.empty() && peer.ip == ip);
+          }),
+          sml_peers.end());
+        dropped = before - sml_peers.size();
+      }
+      if (dropped && !config::sunshine.flags[config::flag::FRESH_STATE]) {
+        save_state();
+      }
+      if (dropped) {
+        BOOST_LOG(info) << "SMLPeer: forgot "sv << dropped << " pairing record(s) for a removed device [name="sv
+                        << name.c_str() << ']';
+      }
+    }
+
   }  // namespace pairing
 
   void

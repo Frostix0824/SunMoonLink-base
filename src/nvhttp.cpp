@@ -79,6 +79,7 @@
 #include "process.h"
 #include "remote_usb/reverse_tunnel_service.h"
 #include "rtsp.h"
+#include "sml/session_control.h"
 #include "startup_gate.h"
 #include "stream.h"
 #include "touch_keyboard_session.h"
@@ -1303,6 +1304,102 @@ namespace nvhttp {
     https_server.resource["^/pair$"]["GET"] = pairing::pair_https;
     // 0.2-09b: certificate exchange (password in the body, see pairing.cpp).
     https_server.resource["^/sml/pair$"]["POST"] = pairing::sml_pair_https;
+    // 0.2-11: one client drives at a time. Any paired client may reach this —
+    // the TLS layer already requires a certificate in this host's trust list,
+    // and there is no extra allowlist. Body is tiny:
+    //   { "uuid": "<caller uuid>", "action": "claim" | "release" }
+    // The identity is the certificate on this connection; a body uuid that
+    // disagrees with it is refused instead of believed.
+    https_server.resource["^/sml/session/claim$"]["POST"] =
+      [](resp_https_t resp, req_https_t req) {
+        const web::CaseInsensitiveMultimap json_headers {
+          { "Content-Type", "application/json" },
+          { "Cache-Control", "no-store" },
+        };
+        const auto caller = get_client_cert_uuid_from_request(req);
+        if (caller.empty()) {
+          resp->write(web::StatusCode::unauthorized, "{\"error\":\"pairing_required\"}", json_headers);
+          return;
+        }
+
+        constexpr std::size_t max_body_size { 512 };
+        const auto body_text = req->content.string();
+        if (body_text.size() > max_body_size) {
+          resp->write(web::StatusCode::payload_too_large, "{\"ok\":false,\"reason\":\"body_too_large\"}", json_headers);
+          return;
+        }
+
+        nlohmann::json input;
+        try {
+          input = nlohmann::json::parse(body_text.empty() ? "{}" : body_text);
+        }
+        catch (const std::exception &) {
+          resp->write(web::StatusCode::bad_request, "{\"ok\":false,\"reason\":\"bad_body\"}", json_headers);
+          return;
+        }
+        if (!input.is_object()) {
+          resp->write(web::StatusCode::bad_request, "{\"ok\":false,\"reason\":\"bad_body\"}", json_headers);
+          return;
+        }
+
+        if (const auto uuid_it = input.find("uuid"); uuid_it != input.end()) {
+          if (!uuid_it->is_string() || uuid_it->get<std::string>() != caller) {
+            BOOST_LOG(warning) << "SmlControl: request uuid does not match the certificate on the connection"sv;
+            resp->write(web::StatusCode::bad_request, "{\"ok\":false,\"reason\":\"uuid_mismatch\"}", json_headers);
+            return;
+          }
+        }
+
+        const std::string action = input.value("action", std::string {});
+        const auto paired = find_paired_client(caller);
+        const std::string caller_name = paired ? paired->name : std::string { "SunMoonLink" };
+
+        if (action == "release") {
+          const auto answer = sml::session_control::release(caller);
+          nlohmann::json out { { "ok", answer.ok } };
+          if (!answer.ok) {
+            out["reason"] = answer.reason;
+            out["by"] = answer.holder_name;
+          }
+          resp->write(answer.ok ? web::StatusCode::ok : web::StatusCode::conflict, out.dump(), json_headers);
+          return;
+        }
+
+        if (action != "claim") {
+          resp->write(web::StatusCode::bad_request, "{\"ok\":false,\"reason\":\"bad_action\"}", json_headers);
+          return;
+        }
+
+        // Self-heal, not a sweep: if the recorded holder claimed the token but
+        // never brought up a session and then went away (its disconnect event
+        // never fired because there was no session to end), the token is free
+        // again after a grace window. A client that claims right before it
+        // mounts its session is well inside this window, so it is never stolen
+        // from. Runs only on a claim, so nothing here is periodic.
+        constexpr double abandoned_claim_seconds { 120.0 };
+        const auto holder = sml::session_control::holder_uuid();
+        if (!holder.empty() && holder != caller) {
+          const auto sessions = stream::session::get_all_sessions_info();
+          const auto still_here = std::any_of(sessions.begin(), sessions.end(), [&](const auto &info) {
+            return info.client_uuid == holder;
+          });
+          if (!still_here && sml::session_control::holder_idle_seconds() > abandoned_claim_seconds) {
+            BOOST_LOG(info) << "SmlControl: holder has no session after the grace window, token freed"sv;
+            sml::session_control::forget_session(holder);
+          }
+        }
+
+        const auto answer = sml::session_control::claim(caller, caller_name);
+        nlohmann::json out { { "ok", answer.ok } };
+        if (!answer.ok) {
+          out["reason"] = answer.reason;
+          if (!answer.holder_name.empty()) {
+            out["by"] = answer.holder_name;
+          }
+          BOOST_LOG(info) << "SmlControl: claim refused, held by "sv << logging::quoted_name(answer.holder_name);
+        }
+        resp->write(answer.ok ? web::StatusCode::ok : web::StatusCode::conflict, out.dump(), json_headers);
+      };
     https_server.resource["^/applist$"]["GET"] = apps::list;
     https_server.resource["^/api/v1/usb-forwarding$"]["GET"] =
       [&](resp_https_t resp, req_https_t req) {

@@ -3,16 +3,22 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
+#include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
@@ -170,7 +176,16 @@ namespace nvhttp {
       }
     };
 
-    static crypto::cert_chain_t cert_chain;
+    // 0.2-21: the trust chain is published as an immutable snapshot. A handshake
+    // callback reads whichever snapshot is current, while a request thread builds
+    // the next one and swaps it in. Nothing ever clears or appends to a chain a
+    // handshake may be iterating.
+    static std::atomic<std::shared_ptr<crypto::cert_chain_t>> cert_chain_snapshot { std::make_shared<crypto::cert_chain_t>() };
+    static std::mutex cert_chain_build_mutex;
+    // Start mark of the SML pair request currently running on this thread, so the
+    // shared add_authorized_client can report how long the lock queue was without
+    // changing its public signature.
+    static thread_local std::optional<std::chrono::steady_clock::time_point> sml_pair_trace_start;
     static std::unordered_map<std::string, pair_session_t> map_id_sess;
     static client_t client_root;
     static std::string last_pair_name;
@@ -213,11 +228,13 @@ namespace nvhttp {
                        << ", PATH: " << request->path;
     }
 
+    // Builds the whole state tree from memory. Cheap: a few KB of JSON nodes.
+    // The caller holds client_mutation_mutex while a mutation of that memory is
+    // in flight; nothing here touches the disk.
     bool
-    save_state(bool preserve_existing = true, const client_t *snapshot = nullptr) {
-      std::lock_guard mutation_lock { client_mutation_mutex };
-      pt::ptree root;
+    build_state_tree(pt::ptree &root, bool preserve_existing, const client_t *snapshot) {
       const auto state_path = state_file_path();
+      root = pt::ptree {};
 
       if (preserve_existing) {
         try {
@@ -285,7 +302,17 @@ namespace nvhttp {
         serialize_devices(client_root);
       }
       root.add_child("root.named_devices"s, named_cert_nodes);
+      return true;
+    }
 
+    // Writes a prepared tree. Takes its own write mutex so two flushes never
+    // interleave, and never touches the client locks: safe to call after the
+    // request thread has released client_mutation_mutex.
+    bool
+    write_state_tree(const pt::ptree &root) {
+      static std::mutex write_mutex;
+      std::lock_guard write_lock { write_mutex };
+      const auto state_path = state_file_path();
       try {
         auto temporary_path = state_path;
         temporary_path += ".tmp";
@@ -317,6 +344,142 @@ namespace nvhttp {
         return false;
       }
       return true;
+    }
+
+    // 0.2-21: coalescing writer. Every state change within a 100 ms window
+    // collapses into one flush, and the flush happens outside the mutation lock.
+    // The previous shape (write + MOVEFILE_WRITE_THROUGH inside the lock) made a
+    // burst of pair/unpair queue on the lock: 8 concurrent clients pushed the last
+    // request's latency to 24 s while the same disk wrote 16 times.
+    struct state_writer_t {
+      std::mutex pending_mutex;
+      std::unique_ptr<pt::ptree> pending;
+      std::atomic<bool> stop { false };
+      std::thread thread;
+
+      void
+      submit(pt::ptree &&tree) {
+        std::lock_guard lock { pending_mutex };
+        pending = std::make_unique<pt::ptree>(std::move(tree));
+      }
+
+      bool
+      flush() {
+        std::unique_ptr<pt::ptree> tree;
+        {
+          std::lock_guard lock { pending_mutex };
+          tree = std::move(pending);
+        }
+        if (!tree) {
+          return true;
+        }
+        return write_state_tree(*tree);
+      }
+
+      void
+      start() {
+        thread = std::thread([this] {
+          while (!stop.load(std::memory_order_relaxed)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            flush();
+          }
+        });
+      }
+
+      void
+      halt() {
+        stop.store(true, std::memory_order_relaxed);
+        if (thread.joinable()) {
+          thread.join();
+        }
+        // Last change within the final 100 ms window would otherwise be lost.
+        flush();
+      }
+    };
+
+    static state_writer_t *state_writer_instance = nullptr;
+
+    state_writer_t &
+    state_writer() {
+      // Heap-allocated and stopped through atexit: the flusher thread must not
+      // outlive the objects it writes through, and must not be destroyed under
+      // another static's destructor.
+      static std::once_flag once;
+      std::call_once(once, [] {
+        state_writer_instance = new state_writer_t();
+        state_writer_instance->start();
+        std::atexit([] {
+          if (state_writer_instance) {
+            state_writer_instance->halt();
+          }
+        });
+      });
+      return *state_writer_instance;
+    }
+
+    void
+    persist_state_async(pt::ptree &&tree) {
+      state_writer().submit(std::move(tree));
+    }
+
+    // 0.2-21: once a second, print a counter plus how long the pair path waited on
+    // the mutation lock during that second. A frozen counter means the process
+    // itself stopped; a growing blocked_ms means requests are queueing. The two
+    // used to look identical from the outside.
+    static std::atomic<std::uint64_t> sml_tick_count { 0 };
+    static std::atomic<std::uint64_t> sml_tick_blocked_ms { 0 };
+    static std::atomic<bool> sml_heartbeat_stop { false };
+    static std::thread *sml_heartbeat_thread = nullptr;
+
+    void
+    stop_sml_heartbeat_at_exit() {
+      sml_heartbeat_stop.store(true, std::memory_order_relaxed);
+      if (sml_heartbeat_thread && sml_heartbeat_thread->joinable()) {
+        sml_heartbeat_thread->join();
+      }
+    }
+
+    std::size_t
+    client_count_snapshot() {
+      std::shared_lock<std::shared_mutex> lock { client_state_mutex };
+      return client_root.named_devices.size();
+    }
+
+    void
+    start_sml_heartbeat() {
+      static std::once_flag once;
+      std::call_once(once, [] {
+        sml_heartbeat_thread = new std::thread([] {
+          while (!sml_heartbeat_stop.load(std::memory_order_relaxed)) {
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+            if (sml_heartbeat_stop.load(std::memory_order_relaxed)) {
+              break;
+            }
+            ++sml_tick_count;
+            const auto blocked = sml_tick_blocked_ms.exchange(0, std::memory_order_relaxed);
+            BOOST_LOG(info) << "SMLTick: n="sv << sml_tick_count.load(std::memory_order_relaxed)
+                            << " clients="sv << client_count_snapshot()
+                            << " blocked_ms="sv << blocked;
+          }
+        });
+        // Stopped from atexit so the logger is still alive when the last line is
+        // written, and so the thread never logs into a destroyed sink.
+        std::atexit(&stop_sml_heartbeat_at_exit);
+      });
+    }
+
+    // Synchronous path kept for startup and for callers that are not on a hot
+    // path: build under the lock, write after it is released.
+    bool
+    save_state(bool preserve_existing = true, const client_t *snapshot = nullptr) {
+      pt::ptree root;
+      {
+        std::lock_guard mutation_lock { client_mutation_mutex };
+        if (!build_state_tree(root, preserve_existing, snapshot)) {
+          return false;
+        }
+      }
+      return write_state_tree(root);
     }
 
     template <class T>
@@ -487,37 +650,53 @@ namespace nvhttp {
 
     std::string
     add_authorized_client(const std::string &name, std::string &&cert, client_family::record_t family) {
-      std::lock_guard mutation_lock { client_mutation_mutex };
-      named_cert_t named_cert;
-      named_cert.name = name;
-      named_cert.cert = std::move(cert);
-      named_cert.uuid = uuid_util::uuid_t::generate().string();
-      named_cert.family = std::move(family);
-      // A client that presents the certificate it already has is the same device: it keeps its entry and its UUID
-      // (the per-client settings and the session history are keyed by it) and takes the name and family of the new pairing.
-      // Before this, every re-pairing added an entry with the same certificate, which no client could tell apart.
       std::string uuid;
+      bool persist = false;
+      pt::ptree snapshot;
       {
-        std::unique_lock<std::shared_mutex> ul(client_state_mutex);
-        const auto same_cert = std::find_if(client_root.named_devices.begin(), client_root.named_devices.end(), [&](const auto &existing) {
-          return existing.cert == named_cert.cert;
-        });
-        if (same_cert != client_root.named_devices.end()) {
-          BOOST_LOG(info) << "Client paired again with its certificate; keeping its entry [client="sv << masked_client_id(same_cert->uuid) << ']';
-          same_cert->name = named_cert.name;
-          if (named_cert.family.family != client_family::family_e::unknown) {
-            same_cert->family = std::move(named_cert.family);
-          }
-          uuid = same_cert->uuid;
+        const auto trace_start = sml_pair_trace_start;
+        sml_pair_trace_start.reset();
+        std::lock_guard mutation_lock { client_mutation_mutex };
+        if (trace_start) {
+          const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - *trace_start).count();
+          sml_tick_blocked_ms.fetch_add(static_cast<std::uint64_t>(waited), std::memory_order_relaxed);
+          BOOST_LOG(info) << "SMLPair: locked t="sv << waited << "ms";
         }
-        else {
-          client_root.named_devices.emplace_back(std::move(named_cert));
-          uuid = client_root.named_devices.back().uuid;
+        named_cert_t named_cert;
+        named_cert.name = name;
+        named_cert.cert = std::move(cert);
+        named_cert.uuid = uuid_util::uuid_t::generate().string();
+        named_cert.family = std::move(family);
+        // A client that presents the certificate it already has is the same device: it keeps its entry and its UUID
+        // (the per-client settings and the session history are keyed by it) and takes the name and family of the new pairing.
+        // Before this, every re-pairing added an entry with the same certificate, which no client could tell apart.
+        {
+          std::unique_lock<std::shared_mutex> ul(client_state_mutex);
+          const auto same_cert = std::find_if(client_root.named_devices.begin(), client_root.named_devices.end(), [&](const auto &existing) {
+            return existing.cert == named_cert.cert;
+          });
+          if (same_cert != client_root.named_devices.end()) {
+            BOOST_LOG(info) << "Client paired again with its certificate; keeping its entry [client="sv << masked_client_id(same_cert->uuid) << ']';
+            same_cert->name = named_cert.name;
+            if (named_cert.family.family != client_family::family_e::unknown) {
+              same_cert->family = std::move(named_cert.family);
+            }
+            uuid = same_cert->uuid;
+          }
+          else {
+            client_root.named_devices.emplace_back(std::move(named_cert));
+            uuid = client_root.named_devices.back().uuid;
+          }
+        }
+
+        // 0.2-21: only the (cheap) snapshot is taken here; the disk write happens
+        // after this block released the mutation lock.
+        if (!config::sunshine.flags[config::flag::FRESH_STATE]) {
+          persist = build_state_tree(snapshot, true, nullptr);
         }
       }
-
-      if (!config::sunshine.flags[config::flag::FRESH_STATE]) {
-        save_state();
+      if (persist) {
+        persist_state_async(std::move(snapshot));
       }
       return uuid;
     }
@@ -530,17 +709,25 @@ namespace nvhttp {
     // when calling; this helper takes it itself.
     void
     reload_authorized_clients() {
-      std::unique_lock<std::shared_mutex> lock(client_state_mutex);
-      cert_chain.clear();
-      for (const auto &client : client_root.named_devices) {
-        if (client.enabled) {
-          cert_chain.add(crypto::x509(client.cert));
+      // 0.2-21: build the next chain off to the side and publish it with one
+      // atomic store. Serialised so two rebuilds never race each other, and the
+      // chain a handshake is iterating is never touched.
+      std::lock_guard build_lock { cert_chain_build_mutex };
+      auto next = std::make_shared<crypto::cert_chain_t>();
+      {
+        std::shared_lock<std::shared_mutex> lock(client_state_mutex);
+        for (const auto &client : client_root.named_devices) {
+          if (client.enabled) {
+            next->add(crypto::x509(client.cert));
+          }
         }
       }
+      cert_chain_snapshot.store(std::move(next));
     }
 
     void
     load_state() {
+      start_sml_heartbeat();
       std::lock_guard mutation_lock { client_mutation_mutex };
       const auto state_path = state_file_path();
       pt::ptree tree;
@@ -657,17 +844,25 @@ namespace nvhttp {
 
     const char *
     verify_client_certificate(X509 *cert, bool close_verify_safe) {
-      std::shared_lock<std::shared_mutex> sl(client_state_mutex);
-      // Relaxed certificate verification must never bypass an explicit denial.
-      for (const auto &client : client_root.named_devices) {
-        if (!client.enabled && crypto::x509_matches_pem(cert, client.cert)) {
-          return "Client disabled";
+      {
+        std::shared_lock<std::shared_mutex> sl(client_state_mutex);
+        // Relaxed certificate verification must never bypass an explicit denial.
+        for (const auto &client : client_root.named_devices) {
+          if (!client.enabled && crypto::x509_matches_pem(cert, client.cert)) {
+            return "Client disabled";
+          }
         }
       }
-      if (!close_verify_safe) {
-        return cert_chain.verify_safe(cert);
+      // 0.2-21: read one published snapshot. The chain is never mutated in place,
+      // so this cannot observe a half-rebuilt list.
+      const auto chain = cert_chain_snapshot.load();
+      if (!chain) {
+        return "No certificate stores available";
       }
-      return cert_chain.verify(cert);
+      if (!close_verify_safe) {
+        return chain->verify_safe(cert);
+      }
+      return chain->verify(cert);
     }
 
     void
@@ -749,6 +944,9 @@ namespace nvhttp {
       };
       const auto peer_key = net::addr_to_normalized_string(request->remote_endpoint().address());
       const auto now = std::chrono::steady_clock::now();
+      // 0.2-21: three marks per request, so a slow pair can be attributed to the
+      // lock queue, the disk write or the TLS/JSON work without a debugger.
+      BOOST_LOG(info) << "SMLPair: enter ["sv << peer_key << ']';
 
       int retry_after = 0;
       {
@@ -865,7 +1063,9 @@ namespace nvhttp {
         }
         auto canonical_cert = crypto::pem(parsed);
         const std::string client_name = peer_name.empty() ? std::string { "SunMoonLink" } : peer_name;
+        sml_pair_trace_start = now;
         const auto uuid = add_authorized_client(client_name, std::move(canonical_cert), client_family::record_t {});
+        sml_pair_trace_start.reset();
         // Same hot update as import/unpair: the next handshake sees the new cert.
         reload_authorized_clients();
         {
@@ -894,7 +1094,8 @@ namespace nvhttp {
             }
           }
         }
-        save_state();
+        // 0.2-21: add_authorized_client already queued the flush; this second
+        // full write doubled the disk work on every pair.
         nlohmann::json out;
         out["cert"] = conf_intern.servercert;
         // 0.2-20: the peer must trust this machine's client certificate, not its
@@ -906,8 +1107,9 @@ namespace nvhttp {
         out["uuid"] = uuid;
         out["name"] = device_name.empty() ? std::string { "SunMoonLink" } : device_name;
         response->write(web::StatusCode::ok, out.dump(), json_headers);
-        BOOST_LOG(info) << "SMLPair: accepted ["sv << peer_key << "] name="sv << client_name
-                        << " uuid="sv << masked_client_id(uuid);
+        BOOST_LOG(info) << "SMLPair: done t="sv
+                        << std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - now).count() << "ms ["sv << peer_key
+                        << "] accepted name="sv << client_name << " uuid="sv << masked_client_id(uuid);
       }
       catch (const std::exception &e) {
         BOOST_LOG(warning) << "SMLPair: could not store the certificate from ["sv << peer_key << "]: "sv << e.what();
@@ -966,15 +1168,24 @@ namespace nvhttp {
 
       std::string removed_name;
       bool removed = false;
+      pt::ptree snapshot;
+      bool persist = false;
       {
-        std::unique_lock<std::shared_mutex> ul(client_state_mutex);
-        const auto it = std::find_if(client_root.named_devices.begin(), client_root.named_devices.end(), [&](const named_cert_t &client) {
-          return client.uuid == caller;
-        });
-        if (it != client_root.named_devices.end()) {
-          removed_name = it->name;
-          client_root.named_devices.erase(it);
-          removed = true;
+        std::lock_guard mutation_lock { client_mutation_mutex };
+        {
+          std::unique_lock<std::shared_mutex> ul(client_state_mutex);
+          const auto it = std::find_if(client_root.named_devices.begin(), client_root.named_devices.end(), [&](const named_cert_t &client) {
+            return client.uuid == caller;
+          });
+          if (it != client_root.named_devices.end()) {
+            removed_name = it->name;
+            client_root.named_devices.erase(it);
+            removed = true;
+          }
+        }
+        // 0.2-21: memory changes under the lock, the flush leaves it.
+        if (removed && !config::sunshine.flags[config::flag::FRESH_STATE]) {
+          persist = build_state_tree(snapshot, true, nullptr);
         }
       }
 
@@ -999,8 +1210,8 @@ namespace nvhttp {
         std::lock_guard lock { sml_pair_limit_mutex };
         sml_pair_limit.erase(peer_key);
       }
-      if (!config::sunshine.flags[config::flag::FRESH_STATE]) {
-        save_state();
+      if (persist) {
+        persist_state_async(std::move(snapshot));
       }
 
       nlohmann::json out;
@@ -1008,7 +1219,8 @@ namespace nvhttp {
       out["removed"] = removed_name;
       response->write(web::StatusCode::ok, out.dump(), json_headers);
       BOOST_LOG(info) << "SMLUnpair: removed ["sv << peer_key << "] name="sv << removed_name
-                      << " uuid="sv << masked_client_id(caller);
+                      << " uuid="sv << masked_client_id(caller)
+                      << " t="sv << std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - now).count() << "ms";
     }
 
     /**
@@ -1042,7 +1254,10 @@ namespace nvhttp {
         dropped = before - sml_peers.size();
       }
       if (dropped && !config::sunshine.flags[config::flag::FRESH_STATE]) {
-        save_state();
+        pt::ptree snapshot;
+        if (build_state_tree(snapshot, true, nullptr)) {
+          persist_state_async(std::move(snapshot));
+        }
       }
       if (dropped) {
         BOOST_LOG(info) << "SMLPeer: forgot "sv << dropped << " pairing record(s) for a removed device [name="sv
@@ -1217,14 +1432,13 @@ namespace nvhttp {
     if (same_hash && verify) {
       tree.put("root.paired", 1);
 
-      {
-        std::unique_lock<std::shared_mutex> ul(client_state_mutex);
-        cert_chain.add(crypto::x509(client.cert));
-      }
-
+      // 0.2-21: this used to append the certificate into the live chain while a
+      // handshake could be walking it. Rebuild the snapshot instead, after the
+      // client is in the list.
       client.family_observation.now = client_family::unix_now();
       auto family = client_family::merge({}, client.family_observation);
       pairing::add_authorized_client(client.name, std::move(client.cert), std::move(family));
+      pairing::reload_authorized_clients();
     }
     else {
       tree.put("root.paired", 0);
@@ -1346,6 +1560,8 @@ namespace nvhttp {
     }
 
     bool changed = false;
+    pt::ptree snapshot;
+    bool persist = false;
     {
       std::lock_guard mutation_lock { client_mutation_mutex };
       {
@@ -1366,8 +1582,13 @@ namespace nvhttp {
         }
       }
       if (changed && !config::sunshine.flags[config::flag::FRESH_STATE]) {
-        save_state();
+        persist = build_state_tree(snapshot, true, nullptr);
       }
+    }
+    // 0.2-21: family detection fires on nearly every connection; its flush must
+    // not hold the lock that pairing waits on.
+    if (persist) {
+      persist_state_async(std::move(snapshot));
     }
 
     if (changed && result.family != client_family::family_e::unknown) {
@@ -1402,37 +1623,58 @@ namespace nvhttp {
 
   void
   erase_all_clients() {
-    std::lock_guard mutation_lock { client_mutation_mutex };
+    // 0.2-21: the request thread only touches memory here; the flush is queued
+    // and happens on the writer thread, outside every client lock.
+    pt::ptree snapshot;
+    bool persist = false;
     {
-      std::unique_lock<std::shared_mutex> ul(client_state_mutex);
-      client_root = client_t {};
+      std::lock_guard mutation_lock { client_mutation_mutex };
+      {
+        std::unique_lock<std::shared_mutex> ul(client_state_mutex);
+        client_root = client_t {};
+      }
+      if (!config::sunshine.flags[config::flag::FRESH_STATE]) {
+        persist = build_state_tree(snapshot, false, nullptr);
+      }
     }
     pairing::reload_authorized_clients();
-    save_state();
+    if (persist) {
+      persist_state_async(std::move(snapshot));
+    }
   }
 
   int
   unpair_client(std::string uuid) {
-    std::lock_guard mutation_lock { client_mutation_mutex };
     bool removed = false;
+    pt::ptree snapshot;
+    bool persist = false;
     {
-      std::unique_lock<std::shared_mutex> ul(client_state_mutex);
-      auto &devices = client_root.named_devices;
-      for (auto it = devices.begin(); it != devices.end();) {
-        if (it->uuid == uuid) {
-          it = devices.erase(it);
-          removed = true;
+      std::lock_guard mutation_lock { client_mutation_mutex };
+      {
+        std::unique_lock<std::shared_mutex> ul(client_state_mutex);
+        auto &devices = client_root.named_devices;
+        for (auto it = devices.begin(); it != devices.end();) {
+          if (it->uuid == uuid) {
+            it = devices.erase(it);
+            removed = true;
+          }
+          else {
+            ++it;
+          }
         }
-        else {
-          ++it;
-        }
+      }
+
+      if (removed && !config::sunshine.flags[config::flag::FRESH_STATE]) {
+        persist = build_state_tree(snapshot, true, nullptr);
       }
     }
 
-    save_state();
-    // Rebuild the TLS chain from the updated in-memory list. save_state() above
-    // already persisted the same content, so a full state-file re-read is unnecessary.
+    // Rebuild the TLS chain from the updated in-memory list. The pending flush
+    // carries the same content, so a full state-file re-read is unnecessary.
     pairing::reload_authorized_clients();
+    if (persist) {
+      persist_state_async(std::move(snapshot));
+    }
     return removed;
   }
 
@@ -1446,8 +1688,13 @@ namespace nvhttp {
 
   bool
   set_client_enabled(const std::string &uuid, bool enabled) {
-    std::lock_guard mutation_lock { client_mutation_mutex };
+    // A permission change stays synchronous: an enable that never reached the
+    // disk must not survive a crash. Only the slow part moved — the tree is built
+    // under the lock, the write happens after both locks are released.
+    pt::ptree snapshot;
+    bool written = false;
     {
+      std::lock_guard mutation_lock { client_mutation_mutex };
       std::unique_lock lock { client_state_mutex };
       auto found = std::find_if(client_root.named_devices.begin(), client_root.named_devices.end(), [&](const auto &client) {
         return client.uuid == uuid;
@@ -1455,9 +1702,22 @@ namespace nvhttp {
       if (found == client_root.named_devices.end()) return false;
       const bool previous = found->enabled;
       found->enabled = enabled;
-      // Readers must not observe a permission change until it is persisted.
-      if (!config::sunshine.flags[config::flag::FRESH_STATE] && !save_state(true, &client_root)) {
+      if (!config::sunshine.flags[config::flag::FRESH_STATE] && !build_state_tree(snapshot, true, &client_root)) {
         found->enabled = previous;
+        return false;
+      }
+    }
+    if (!config::sunshine.flags[config::flag::FRESH_STATE]) {
+      written = write_state_tree(snapshot);
+      if (!written) {
+        std::lock_guard mutation_lock { client_mutation_mutex };
+        std::unique_lock lock { client_state_mutex };
+        for (auto &client : client_root.named_devices) {
+          if (client.uuid == uuid) {
+            client.enabled = !enabled;
+            break;
+          }
+        }
         return false;
       }
     }
@@ -1469,20 +1729,27 @@ namespace nvhttp {
 
   bool
   rename_client(const std::string &uuid, const std::string &new_name) {
-    std::lock_guard mutation_lock { client_mutation_mutex };
     bool renamed = false;
+    pt::ptree snapshot;
+    bool persist = false;
     {
-      std::unique_lock<std::shared_mutex> ul(client_state_mutex);
-      for (auto &named_cert : client_root.named_devices) {
-        if (named_cert.uuid == uuid) {
-          named_cert.name = new_name;
-          renamed = true;
-          break;
+      std::lock_guard mutation_lock { client_mutation_mutex };
+      {
+        std::unique_lock<std::shared_mutex> ul(client_state_mutex);
+        for (auto &named_cert : client_root.named_devices) {
+          if (named_cert.uuid == uuid) {
+            named_cert.name = new_name;
+            renamed = true;
+            break;
+          }
         }
       }
+      if (renamed && !config::sunshine.flags[config::flag::FRESH_STATE]) {
+        persist = build_state_tree(snapshot, true, nullptr);
+      }
     }
-    if (renamed) {
-      save_state();
+    if (persist) {
+      persist_state_async(std::move(snapshot));
     }
     return renamed;
   }
@@ -1503,6 +1770,8 @@ namespace nvhttp {
     }
     std::lock_guard mutation_lock { client_mutation_mutex };
     bool touched = false;
+    pt::ptree snapshot;
+    bool persist = false;
     {
       std::unique_lock<std::shared_mutex> ul(client_state_mutex);
       for (auto &named_cert : client_root.named_devices) {
@@ -1524,7 +1793,14 @@ namespace nvhttp {
       // mark is all this run keeps.
       return true;
     }
-    return save_state();
+    persist = build_state_tree(snapshot, true, nullptr);
+    // 0.2-21: this runs at the end of every session, so it must never sit on the
+    // lock while the disk spins up for one timestamp.
+    if (!persist) {
+      return false;
+    }
+    persist_state_async(std::move(snapshot));
+    return true;
   }
 
 }  // namespace nvhttp

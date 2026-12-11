@@ -33,6 +33,7 @@
 #include <nlohmann/json.hpp>
 
 #include "src/config.h"
+#include "src/confighttp/devices_events.h"
 #include "src/crypto.h"
 #include "src/file_handler.h"
 #include "src/globals.h"
@@ -118,6 +119,15 @@ namespace nvhttp {
     };
     std::unordered_map<std::string, sml_pair_limit_t> sml_pair_limit;
     std::mutex sml_pair_limit_mutex;
+
+    // 0.2-20 rework: one pair attempt per peer at a time, plus a short settle
+    // window after it. Three clicks inside one second used to produce three
+    // 200s (the same certificate is idempotent, so nothing duplicated), but a
+    // second and third answer are pointless work and hide a stuck request.
+    // Keyed by socket address; the value is the moment the window ends.
+    std::unordered_map<std::string, std::chrono::steady_clock::time_point> sml_pair_busy;
+    std::mutex sml_pair_busy_mutex;
+    constexpr auto sml_pair_settle { std::chrono::seconds { 2 } };
 
     // Peers that paired into this machine. The core cannot create cards in the
     // local panel, so it records the socket address it saw and the name the
@@ -966,6 +976,45 @@ namespace nvhttp {
         return;
       }
 
+      // 0.2-20 rework: reserve this peer for the duration of the attempt. A
+      // second request that arrives while the first is still working (or within
+      // the settle window right after it) is answered 429 with a code the panel
+      // can show, so rapid clicking cannot queue up repeated pair work.
+      {
+        std::lock_guard lock { sml_pair_busy_mutex };
+        const auto entry = sml_pair_busy.find(peer_key);
+        if (entry != sml_pair_busy.end() && entry->second > now) {
+          const auto left = std::chrono::duration_cast<std::chrono::seconds>(entry->second - now).count() + 1;
+          BOOST_LOG(warning) << "SMLPair: a request from ["sv << peer_key << "] is still settling, refused for "sv << left << 's';
+          nlohmann::json out;
+          out["error"] = "pair_busy";
+          out["retry_after"] = static_cast<int>(left);
+          response->write(web::StatusCode::too_many_requests, out.dump(), json_headers);
+          response->close_connection_after_response = true;
+          return;
+        }
+        sml_pair_busy[peer_key] = now + sml_pair_settle;
+        // Keep this map from growing with peers that never come back.
+        if (sml_pair_busy.size() > 64) {
+          for (auto it = sml_pair_busy.begin(); it != sml_pair_busy.end();) {
+            if (it->second < now) it = sml_pair_busy.erase(it);
+            else ++it;
+          }
+        }
+      }
+      // Any early return between here and the success path hands the peer back
+      // at once, so a wrong password or a bad body can be retried immediately.
+      struct busy_release_t {
+        std::string peer;
+        bool armed { true };
+        ~busy_release_t() {
+          if (!armed) return;
+          std::lock_guard lock { sml_pair_busy_mutex };
+          const auto it = sml_pair_busy.find(peer);
+          if (it != sml_pair_busy.end()) it->second = std::chrono::steady_clock::time_point {};
+        }
+      } busy_release { peer_key };
+
       std::string password, cert_pem, peer_name;
       try {
         std::stringstream body;
@@ -1107,6 +1156,10 @@ namespace nvhttp {
         out["uuid"] = uuid;
         out["name"] = device_name.empty() ? std::string { "SunMoonLink" } : device_name;
         response->write(web::StatusCode::ok, out.dump(), json_headers);
+        // The pair went through: keep the settle window so an impatient second
+        // and third click answer 429 instead of repeating this work.
+        busy_release.armed = false;
+        confighttp::devices_events::publish_devices_changed();
         BOOST_LOG(info) << "SMLPair: done t="sv
                         << std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - now).count() << "ms ["sv << peer_key
                         << "] accepted name="sv << client_name << " uuid="sv << masked_client_id(uuid);
@@ -1218,6 +1271,10 @@ namespace nvhttp {
       out["status"] = true;
       out["removed"] = removed_name;
       response->write(web::StatusCode::ok, out.dump(), json_headers);
+      // 0.2-20: one entry left the trust list. Same fact-only push as pairing;
+      // this runs after the state flush is queued, so it adds no disk time to
+      // the request.
+      confighttp::devices_events::publish_devices_changed();
       BOOST_LOG(info) << "SMLUnpair: removed ["sv << peer_key << "] name="sv << removed_name
                       << " uuid="sv << masked_client_id(caller)
                       << " t="sv << std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - now).count() << "ms";

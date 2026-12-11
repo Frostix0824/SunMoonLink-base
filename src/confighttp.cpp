@@ -6,6 +6,7 @@
 #include "ai/http_stream.h"
 #include "config.h"
 #include "confighttp/local_auth_token.h"
+#include "confighttp/devices_events.h"
 #include "confighttp/routes.h"
 #include "confighttp/types.h"
 #include "globals.h"
@@ -180,6 +181,7 @@ namespace confighttp {
     shutdown_event->view();
 
     local_auth_token::stop_monitor();
+    devices_events::shutdown();
     ai::http::shutdown_streams();
     image_enhancement::api::shutdown();
     ::sparxie::stop_art_refresh();

@@ -10,6 +10,7 @@
 #include "src/config.h"
 #include "src/confighttp/auth.h"
 #include "src/confighttp/common.h"
+#include "src/confighttp/devices_events.h"
 #include "src/confighttp/local_auth_token.h"
 #include "src/confighttp/pairing.h"
 #include "src/crypto.h"
@@ -460,6 +461,9 @@ namespace confighttp::clients {
           rtsp_stream::terminate_client_sessions(uuid);
           nvhttp::pairing::forget_sml_peer(name, ip);
           BOOST_LOG(info) << "RemoveClient: removed [name="sv << name.c_str() << ']';
+          // 0.2-20: the local panel hears about the deletion instead of polling
+          // for it. The push is a queue append, not a socket wait.
+          devices_events::publish_devices_changed();
         }
         output["uuid"] = uuid;
         output["status"] = removed;

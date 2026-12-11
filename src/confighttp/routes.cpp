@@ -14,6 +14,7 @@
 #include "src/confighttp/common.h"
 #include "src/confighttp/configuration.h"
 #include "src/confighttp/diagnostics.h"
+#include "src/confighttp/devices_events.h"
 #include "src/confighttp/doctor.h"
 #include "src/confighttp/gpu_driver_guard.h"
 #include "src/confighttp/dualsense.h"
@@ -43,6 +44,8 @@ namespace confighttp {
     confighttp::dualsense::register_routes(server);
     confighttp::configuration::register_routes(server);
     confighttp::clients::register_routes(server);
+    // 0.2-20: fact-only push for the device list; the panel no longer polls.
+    confighttp::devices_events::register_routes(server);
     confighttp::pairing::register_routes(server);
     confighttp::diagnostics::register_routes(server);
     confighttp::doctor::register_routes(server);

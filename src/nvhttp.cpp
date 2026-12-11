@@ -1236,8 +1236,12 @@ namespace nvhttp {
     // 0.2-09b: exactly one route may be served without a paired certificate —
     // the certificate exchange. Comparison is byte-exact, so "/sml/pair/",
     // "/SML/PAIR", percent-encoded or path-traversal variants never match.
+    // 0.2-20: /sml/unpair joins it for the opposite direction: a machine whose
+    // certificate was already deleted must still get 403 not_paired instead of
+    // a handshake failure. The handler removes nothing unless the presented
+    // certificate matches a stored entry.
     https_server.allow_unpaired = [](const std::string &method, const std::string &path) {
-      return method == "POST" && path == "/sml/pair";
+      return method == "POST" && (path == "/sml/pair" || path == "/sml/unpair");
     };
 
     https_server.on_verify_failed = [](resp_https_t resp, req_https_t req) {
@@ -1304,6 +1308,8 @@ namespace nvhttp {
     https_server.resource["^/pair$"]["GET"] = pairing::pair_https;
     // 0.2-09b: certificate exchange (password in the body, see pairing.cpp).
     https_server.resource["^/sml/pair$"]["POST"] = pairing::sml_pair_https;
+    // 0.2-20: symmetric delete, certificate-identified (see pairing.cpp).
+    https_server.resource["^/sml/unpair$"]["POST"] = pairing::sml_unpair_https;
     // 0.2-11: one client drives at a time. Any paired client may reach this —
     // the TLS layer already requires a certificate in this host's trust list,
     // and there is no extra allowlist. Body is tiny:

@@ -120,6 +120,7 @@ namespace nvhttp {
     struct sml_peer_t {
       std::string ip;
       std::string name;
+      std::string uuid;  ///< 0.2-20: trust-list entry this peer's certificate created
       std::int64_t at { 0 };
     };
     std::vector<sml_peer_t> sml_peers;
@@ -253,6 +254,7 @@ namespace nvhttp {
           pt::ptree peer_node;
           peer_node.put("ip"s, peer.ip);
           peer_node.put("name"s, peer.name);
+          peer_node.put("uuid"s, peer.uuid);
           peer_node.put("at"s, peer.at);
           peer_nodes.push_back(std::make_pair(""s, peer_node));
         }
@@ -586,6 +588,7 @@ namespace nvhttp {
             sml_peer_t peer;
             peer.ip = node.get<std::string>("ip", "");
             peer.name = node.get<std::string>("name", "");
+            peer.uuid = node.get<std::string>("uuid", "");
             peer.at = node.get<std::int64_t>("at", 0);
             if (!peer.ip.empty()) {
               sml_peers.push_back(std::move(peer));
@@ -702,6 +705,32 @@ namespace nvhttp {
         return true;
       }
       return save_state();
+    }
+
+    /**
+     * @brief 0.2-20: this machine's own client certificate (public PEM).
+     *
+     * Same source as GET /sml/client-cert: the file named by
+     * config::nvhttp.sml_client_cert, written once by --gen-identity. Only the
+     * public certificate is queued; the private key is never read here.
+     */
+    std::string
+    read_local_client_cert_pem() {
+      const std::string &cert_path = config::nvhttp.sml_client_cert;
+      if (cert_path.empty()) {
+        return {};
+      }
+      std::ifstream in(cert_path, std::ios::binary);
+      if (!in) {
+        BOOST_LOG(warning) << "SMLPair: local client certificate not readable: "sv << cert_path;
+        return {};
+      }
+      std::string pem((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+      if (pem.find("BEGIN CERTIFICATE") == std::string::npos) {
+        BOOST_LOG(warning) << "SMLPair: local client certificate is not a PEM certificate: "sv << cert_path;
+        return {};
+      }
+      return pem;
     }
 
     /**
@@ -851,13 +880,14 @@ namespace nvhttp {
           for (auto &peer : sml_peers) {
             if (peer.ip == peer_key) {
               peer.name = client_name;
+              peer.uuid = uuid;
               peer.at = at;
               merged = true;
               break;
             }
           }
           if (!merged) {
-            sml_peers.push_back({ peer_key, client_name, at });
+            sml_peers.push_back({ peer_key, client_name, uuid, at });
             constexpr std::size_t max_peers { 64 };
             if (sml_peers.size() > max_peers) {
               sml_peers.erase(sml_peers.begin());
@@ -867,6 +897,13 @@ namespace nvhttp {
         save_state();
         nlohmann::json out;
         out["cert"] = conf_intern.servercert;
+        // 0.2-20: the peer must trust this machine's client certificate, not its
+        // server certificate. `cert` stays for older clients that read it.
+        const auto local_client_cert = read_local_client_cert_pem();
+        if (!local_client_cert.empty()) {
+          out["client_cert"] = local_client_cert;
+        }
+        out["uuid"] = uuid;
         out["name"] = device_name.empty() ? std::string { "SunMoonLink" } : device_name;
         response->write(web::StatusCode::ok, out.dump(), json_headers);
         BOOST_LOG(info) << "SMLPair: accepted ["sv << peer_key << "] name="sv << client_name
@@ -880,6 +917,101 @@ namespace nvhttp {
     }
 
     /**
+     * @brief 0.2-20: symmetric delete. The caller presents its own client
+     *        certificate; the record is found by that certificate (the TLS
+     *        layer resolves it to the entry's UUID by a byte-exact PEM match),
+     *        then both the trust-list entry and its peer record are removed.
+     *
+     * Reached with any client certificate on purpose: when the peer has
+     * already deleted this machine first, the certificate no longer verifies,
+     * and the answer must still be a real 403 rather than a handshake failure.
+     * Nothing is removed unless the presented certificate is in the list.
+     */
+    void
+    sml_unpair_https(resp_https_t response, req_https_t request) {
+      const web::CaseInsensitiveMultimap json_headers {
+        { "Content-Type", "application/json" },
+        { "Cache-Control", "no-store" },
+      };
+      const auto peer_key = net::addr_to_normalized_string(request->remote_endpoint().address());
+      const auto now = std::chrono::steady_clock::now();
+
+      int retry_after = 0;
+      {
+        std::lock_guard lock { sml_pair_limit_mutex };
+        const auto entry = sml_pair_limit.find(peer_key);
+        if (entry != sml_pair_limit.end() && entry->second.locked_until > now) {
+          retry_after = static_cast<int>(std::chrono::duration_cast<std::chrono::seconds>(entry->second.locked_until - now).count()) + 1;
+        }
+      }
+      if (retry_after > 0) {
+        nlohmann::json out;
+        out["error"] = "locked";
+        out["retry_after"] = retry_after;
+        response->write(web::StatusCode::too_many_requests, out.dump(), json_headers);
+        response->close_connection_after_response = true;
+        return;
+      }
+
+      // The TLS identity is the UUID of the record whose certificate matched
+      // this connection's peer certificate byte for byte (see
+      // client_uuid_for_cert). Empty means this certificate is not in the list.
+      const std::string caller = request->client_uuid;
+      if (caller.empty()) {
+        BOOST_LOG(info) << "SMLUnpair: no trust-list entry for the presented certificate from ["sv << peer_key << ']';
+        response->write(web::StatusCode::forbidden, R"({"error":"not_paired"})", json_headers);
+        response->close_connection_after_response = true;
+        return;
+      }
+
+      std::string removed_name;
+      bool removed = false;
+      {
+        std::unique_lock<std::shared_mutex> ul(client_state_mutex);
+        const auto it = std::find_if(client_root.named_devices.begin(), client_root.named_devices.end(), [&](const named_cert_t &client) {
+          return client.uuid == caller;
+        });
+        if (it != client_root.named_devices.end()) {
+          removed_name = it->name;
+          client_root.named_devices.erase(it);
+          removed = true;
+        }
+      }
+
+      if (!removed) {
+        response->write(web::StatusCode::forbidden, R"({"error":"not_paired"})", json_headers);
+        response->close_connection_after_response = true;
+        return;
+      }
+
+      // The caller no longer authenticates anywhere else: rebuild the chain now.
+      reload_authorized_clients();
+
+      {
+        std::lock_guard lock { sml_peers_mutex };
+        sml_peers.erase(
+          std::remove_if(sml_peers.begin(), sml_peers.end(), [&](const sml_peer_t &peer) {
+            return peer.uuid == caller || (peer.uuid.empty() && !removed_name.empty() && peer.name == removed_name);
+          }),
+          sml_peers.end());
+      }
+      {
+        std::lock_guard lock { sml_pair_limit_mutex };
+        sml_pair_limit.erase(peer_key);
+      }
+      if (!config::sunshine.flags[config::flag::FRESH_STATE]) {
+        save_state();
+      }
+
+      nlohmann::json out;
+      out["status"] = true;
+      out["removed"] = removed_name;
+      response->write(web::StatusCode::ok, out.dump(), json_headers);
+      BOOST_LOG(info) << "SMLUnpair: removed ["sv << peer_key << "] name="sv << removed_name
+                      << " uuid="sv << masked_client_id(caller);
+    }
+
+    /**
      * @brief JSON array of peers that paired into this machine, for the local
      *        panel to create missing device cards. Never exposed off-machine.
      */
@@ -888,7 +1020,7 @@ namespace nvhttp {
       nlohmann::json out = nlohmann::json::array();
       std::lock_guard lock { sml_peers_mutex };
       for (const auto &peer : sml_peers) {
-        out.push_back({ { "ip", peer.ip }, { "name", peer.name }, { "at", peer.at } });
+        out.push_back({ { "ip", peer.ip }, { "name", peer.name }, { "uuid", peer.uuid }, { "at", peer.at } });
       }
       return out.dump();
     }

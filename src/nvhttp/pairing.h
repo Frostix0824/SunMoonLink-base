@@ -71,6 +71,14 @@ namespace nvhttp::pairing {
   sml_pair_https(resp_https_t response, req_https_t request);
 
   /**
+   * @brief 0.2-20: symmetric delete. POST /sml/unpair on 47984. The caller's
+   *        own client certificate identifies the trust-list entry to remove;
+   *        a certificate that is not in the list answers 403 not_paired.
+   */
+  void
+  sml_unpair_https(resp_https_t response, req_https_t request);
+
+  /**
    * @brief 0.2-09b: JSON array of peers that paired into this machine
    *        ([{ip, name, at}]) so the local panel can add their cards.
    */

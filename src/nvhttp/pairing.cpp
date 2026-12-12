@@ -1281,6 +1281,81 @@ namespace nvhttp {
     }
 
     /**
+     * @brief 0.2-27: authoritative peer verdict for the deleted-party UI.
+     *
+     * GET /sml/peercheck on 47984. The route is admitted through
+     * allow_unpaired (same precondition as /sml/unpair) so a certificate that
+     * was deleted from named_devices still reaches this handler: the TLS gate
+     * would otherwise refuse it before routing and the client could only see a
+     * handshake-level failure. Identity comes from request->client_uuid,
+     * injected by the same identify callback (client_uuid_for_cert) that every
+     * paired route uses — no second certificate-verification stack is built.
+     *
+     * - presented cert matches an enabled trust-list entry -> 200 JSON
+     *   {"status":true,"name":...,"enabled":true}
+     * - no cert / cert deleted or disabled / uuid vanished between handshake
+     *   and handler -> explicit HTTP 403 with XML <status>403</status>; this
+     *   branch must never fall through to a generic 500 or a timeout path.
+     */
+    void
+    sml_peercheck_https(resp_https_t response, req_https_t request) {
+      const web::CaseInsensitiveMultimap json_headers {
+        { "Content-Type", "application/json" },
+        { "Cache-Control", "no-store" },
+      };
+      const web::CaseInsensitiveMultimap xml_headers {
+        { "Content-Type", "application/xml" },
+        { "Cache-Control", "no-store" },
+      };
+      const auto peer_key = net::addr_to_normalized_string(request->remote_endpoint().address());
+
+      // Explicit 403 XML for every authentication failure shape: missing
+      // client certificate, certificate not in the list (already deleted),
+      // or a disabled entry (identify only returns enabled matches).
+      auto write_forbidden = [&](const char *reason) {
+        BOOST_LOG(warning) << "SMLPeerCheck: 403 ["sv << peer_key << "] "sv << reason;
+        pt::ptree tree;
+        tree.put("root.status", 403);
+        tree.put("root.status_message", "The client certificate is not in the trust list.");
+        std::ostringstream data;
+        pt::write_xml(data, tree);
+        response->write(web::StatusCode::forbidden, data.str(), xml_headers);
+        response->close_connection_after_response = true;
+      };
+
+      const std::string caller = request->client_uuid;
+      if (caller.empty()) {
+        write_forbidden("no trusted certificate presented");
+        return;
+      }
+
+      std::string peer_name;
+      {
+        std::shared_lock<std::shared_mutex> sl(client_state_mutex);
+        const auto it = std::find_if(client_root.named_devices.begin(), client_root.named_devices.end(), [&](const named_cert_t &client) {
+          return client.uuid == caller;
+        });
+        if (it != client_root.named_devices.end()) {
+          peer_name = it->name;
+        }
+      }
+      if (peer_name.empty()) {
+        // The certificate matched at handshake but the entry was removed
+        // before the handler ran; answer 403 instead of a generic 500.
+        write_forbidden("uuid no longer in trust list");
+        return;
+      }
+
+      nlohmann::json out;
+      out["status"] = true;
+      out["name"] = peer_name;
+      out["enabled"] = true;
+      response->write(web::StatusCode::ok, out.dump(), json_headers);
+      BOOST_LOG(info) << "SMLPeerCheck: 200 ["sv << peer_key << "] name="sv << peer_name
+                      << " uuid="sv << masked_client_id(caller);
+    }
+
+    /**
      * @brief JSON array of peers that paired into this machine, for the local
      *        panel to create missing device cards. Never exposed off-machine.
      */

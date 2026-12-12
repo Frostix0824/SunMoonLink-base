@@ -79,6 +79,17 @@ namespace nvhttp::pairing {
   sml_unpair_https(resp_https_t response, req_https_t request);
 
   /**
+   * @brief 0.2-27: authoritative mTLS peer verdict. GET /sml/peercheck on
+   *        47984. Reached through allow_unpaired on purpose: a certificate
+   *        deleted from named_devices no longer verifies at the TLS gate, and
+   *        the answer must still be an explicit HTTP 403 with an XML
+   *        <status>403</status> body instead of a handshake failure / 500.
+   *        A certificate present and enabled in the trust list answers 200.
+   */
+  void
+  sml_peercheck_https(resp_https_t response, req_https_t request);
+
+  /**
    * @brief 0.2-09b: JSON array of peers that paired into this machine
    *        ([{ip, name, at}]) so the local panel can add their cards.
    */

@@ -1240,8 +1240,13 @@ namespace nvhttp {
     // certificate was already deleted must still get 403 not_paired instead of
     // a handshake failure. The handler removes nothing unless the presented
     // certificate matches a stored entry.
+    // 0.2-27: GET /sml/peercheck joins it so a deleted certificate reaches the
+    // handler and gets an explicit 403 XML <status>403</status> instead of the
+    // TLS gate's HTTP-200-with-XML-401 shape (which the client could not tell
+    // apart from a healthy /serverinfo 200).
     https_server.allow_unpaired = [](const std::string &method, const std::string &path) {
-      return method == "POST" && (path == "/sml/pair" || path == "/sml/unpair");
+      return (method == "POST" && (path == "/sml/pair" || path == "/sml/unpair")) ||
+             (method == "GET" && path == "/sml/peercheck");
     };
 
     https_server.on_verify_failed = [](resp_https_t resp, req_https_t req) {
@@ -1310,6 +1315,10 @@ namespace nvhttp {
     https_server.resource["^/sml/pair$"]["POST"] = pairing::sml_pair_https;
     // 0.2-20: symmetric delete, certificate-identified (see pairing.cpp).
     https_server.resource["^/sml/unpair$"]["POST"] = pairing::sml_unpair_https;
+    // 0.2-27: authoritative mTLS peer verdict for the deleted-party card.
+    // 200 when the presented cert is in the trust list; explicit 403 XML
+    // <status>403</status> when it is missing/deleted/disabled (see pairing.cpp).
+    https_server.resource["^/sml/peercheck$"]["GET"] = pairing::sml_peercheck_https;
     // 0.2-11: one client drives at a time. Any paired client may reach this —
     // the TLS layer already requires a certificate in this host's trust list,
     // and there is no extra allowlist. Body is tiny:

@@ -37,6 +37,7 @@
 #include "main.h"
 #include "nvhttp.h"
 #include "process.h"
+#include "sml/vdd_extend.h"
 #include "pyrowave/runtime.h"
 #include "background_probe.h"
 #include "startup_gate.h"
@@ -709,6 +710,9 @@ main(int argc, char *argv[]) {
   });
 
   crash::context::set_phase(crash::context::phase_e::network);
+  // 0.3-41 收尾 W3：host 启动自检。上回会话没正常收尾时（快照 lastEnd=dirty）先把显示恢复回去，
+  // 正常收尾过就什么都不写。放在 HTTP 起来之前做，避免和任何一路新会话抢显示。
+  sml::vdd_extend::startup_recover();
   if (http::init()) {
     BOOST_LOG(fatal) << "HTTP interface failed to initialize"sv;
 
@@ -919,3 +923,4 @@ main(int argc, char *argv[]) {
 #endif
   return lifetime::desired_exit_code;
 }
+

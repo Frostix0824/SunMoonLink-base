@@ -80,6 +80,7 @@
 #include "remote_usb/reverse_tunnel_service.h"
 #include "rtsp.h"
 #include "sml/session_control.h"
+#include "sml/vdd_extend.h"
 #include "startup_gate.h"
 #include "stream.h"
 #include "touch_keyboard_session.h"
@@ -1415,6 +1416,78 @@ namespace nvhttp {
         }
         resp->write(answer.ok ? web::StatusCode::ok : web::StatusCode::conflict, out.dump(), json_headers);
       };
+    // 0.3-41 收尾：扩展虚拟屏的会话开关。三条都不进 allow_unpaired 白名单 ——
+    // 调用方必须是已经配对、证书在这台机器信任名单里的客户端。
+    //   GET  /sml/vdd/status   → 助手可用性 + 我们那块设备的实际状态 + 当前 output_name 指向谁
+    //   POST /sml/vdd/prepare  → {"width":2560,"height":1440,"hz":120}：快照→启用→扩展→设模式→核对 output_name
+    //   POST /sml/vdd/restore  → {"why":"session_stop"}：回快照（回放 + 禁用 + 标记 clean）
+    // 失败一律 409 + {"ok":false,"step":"...","error":"..."}，客户端据此拒绝开始会话，绝不「显示已连接、画面是黑的」。
+    https_server.resource["^/sml/vdd/status$"]["GET"] =
+      [&is_client_paired](resp_https_t resp, req_https_t req) {
+      const web::CaseInsensitiveMultimap json_headers {
+        { "Content-Type", "application/json" },
+        { "Cache-Control", "no-store" },
+      };
+      if (!is_client_paired(get_client_cert_uuid_from_request(req))) {
+        resp->write(web::StatusCode::unauthorized, "{\"error\":\"pairing_required\"}", json_headers);
+        return;
+      }
+      const auto answer = sml::vdd_extend::status();
+      resp->write(answer.ok ? web::StatusCode::ok : web::StatusCode::conflict, answer.to_json(), json_headers);
+    };
+    https_server.resource["^/sml/vdd/prepare$"]["POST"] =
+      [&is_client_paired](resp_https_t resp, req_https_t req) {
+      const web::CaseInsensitiveMultimap json_headers {
+        { "Content-Type", "application/json" },
+        { "Cache-Control", "no-store" },
+      };
+      if (!is_client_paired(get_client_cert_uuid_from_request(req))) {
+        resp->write(web::StatusCode::unauthorized, "{\"error\":\"pairing_required\"}", json_headers);
+        return;
+      }
+      constexpr std::size_t max_body_size { 512 };
+      const auto body_text = req->content.string();
+      if (body_text.size() > max_body_size) {
+        resp->write(web::StatusCode::payload_too_large, "{\"ok\":false,\"step\":\"body\",\"error\":\"body_too_large\"}", json_headers);
+        return;
+      }
+      nlohmann::json input;
+      try {
+        input = nlohmann::json::parse(body_text.empty() ? "{}" : body_text);
+      }
+      catch (const std::exception &) {
+        resp->write(web::StatusCode::bad_request, "{\"ok\":false,\"step\":\"body\",\"error\":\"bad_body\"}", json_headers);
+        return;
+      }
+      const int width { input.value("width", 0) };
+      const int height { input.value("height", 0) };
+      const int hz { input.value("hz", 0) };
+      BOOST_LOG(info) << "SmlVdd: prepare request "sv << width << 'x' << height << '@' << hz;
+      const auto answer = sml::vdd_extend::prepare_extend(width, height, hz);
+      resp->write(answer.ok ? web::StatusCode::ok : web::StatusCode::conflict, answer.to_json(), json_headers);
+    };
+    https_server.resource["^/sml/vdd/restore$"]["POST"] =
+      [&is_client_paired](resp_https_t resp, req_https_t req) {
+      const web::CaseInsensitiveMultimap json_headers {
+        { "Content-Type", "application/json" },
+        { "Cache-Control", "no-store" },
+      };
+      if (!is_client_paired(get_client_cert_uuid_from_request(req))) {
+        resp->write(web::StatusCode::unauthorized, "{\"error\":\"pairing_required\"}", json_headers);
+        return;
+      }
+      const auto body_text = req->content.string();
+      nlohmann::json input;
+      try {
+        input = nlohmann::json::parse(body_text.empty() ? "{}" : body_text);
+      }
+      catch (const std::exception &) {
+        input = nlohmann::json::object();
+      }
+      const std::string why { input.value("why", std::string { "client_restore" }) };
+      const auto answer = sml::vdd_extend::restore(why);
+      resp->write(answer.ok ? web::StatusCode::ok : web::StatusCode::conflict, answer.to_json(), json_headers);
+    };
     https_server.resource["^/applist$"]["GET"] = apps::list;
     https_server.resource["^/api/v1/usb-forwarding$"]["GET"] =
       [&](resp_https_t resp, req_https_t req) {

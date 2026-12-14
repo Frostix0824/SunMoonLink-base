@@ -211,6 +211,9 @@ set(SUNSHINE_HOST_SOURCES
 
     # src/sml（0.2-11：单控制者令牌；SunMoonLink 自己的对端接口用）
     src/sml/session_control.cpp src/sml/session_control.h
+    # src/sml（0.3-41 收尾：扩展虚拟屏的会话自动切换与回滚；显示 API 只在交互会话可用，
+    # 所以采集/回放归 host，设备启停走助手管道）
+    src/sml/vdd_extend.cpp src/sml/vdd_extend.h
 
     # src/streaming
     src/streaming/abr.cpp src/streaming/abr.h

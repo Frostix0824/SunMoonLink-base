@@ -121,6 +121,104 @@ namespace display_device {
       }
     }  // namespace
 
+    // ==== 0.3-41 P0：只认本程序自己的虚拟显示设备，绝不操作别人的驱动 ====
+    // 认定依据 = 安装器写入的 HKLM\SOFTWARE\SunMoonLink\Vdd 记录 + 硬件 ID 段。
+    // 明确禁止用 ROOT\DISPLAY\000N 序号：序号会变，同一台机器上还可能有别的厂商虚拟屏。
+    namespace {
+      constexpr const wchar_t *kSmlVddRegPath = L"SOFTWARE\\SunMoonLink\\Vdd";
+      constexpr const char *kSmlVddRegSource = "HKLM\\SOFTWARE\\SunMoonLink\\Vdd";
+      constexpr const char *kSmlVddGuardTag = "[VDD-GUARD] ";
+
+      std::string sml_wide_to_utf8(const wchar_t *text) {
+        if (!text || !*text) {
+          return {};
+        }
+        const int needed = WideCharToMultiByte(CP_UTF8, 0, text, -1, nullptr, 0, nullptr, nullptr);
+        if (needed <= 0) {
+          return {};
+        }
+        std::string out(static_cast<size_t>(needed - 1), '\0');
+        WideCharToMultiByte(CP_UTF8, 0, text, -1, out.data(), needed, nullptr, nullptr);
+        return out;
+      }
+
+      // 读一个 REG_SZ / REG_MULTI_SZ，多字符串只取第一项。
+      std::string sml_read_reg_text(HKEY key, const wchar_t *name) {
+        wchar_t buffer[520] = {};
+        DWORD size = sizeof(buffer);
+        if (RegGetValueW(key, nullptr, name, RRF_RT_REG_SZ | RRF_RT_REG_MULTI_SZ, nullptr, buffer, &size) != ERROR_SUCCESS) {
+          return {};
+        }
+        return sml_wide_to_utf8(buffer);
+      }
+
+      struct sml_vdd_identity_t {
+        bool record_found = false;
+        std::string stage;
+        std::string hardware_id;      // 记录里的硬件 ID 段（如 MTT1337），不依赖序号
+        std::string device_instance;  // 仅作日志，不用于定位
+      };
+
+      sml_vdd_identity_t sml_read_vdd_identity() {
+        sml_vdd_identity_t identity;
+        HKEY key = nullptr;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, kSmlVddRegPath, 0, KEY_READ, &key) != ERROR_SUCCESS) {
+          return identity;
+        }
+        identity.record_found = true;
+        identity.stage = sml_read_reg_text(key, L"Stage");
+        identity.device_instance = sml_read_reg_text(key, L"DeviceInstanceId");
+        // MonitorInstanceIds 形如 DISPLAY\MTT1337\1&33320f0&10&UID256，取第二段当硬件 ID 标记
+        const std::string monitor_instance = sml_read_reg_text(key, L"MonitorInstanceIds");
+        const size_t first = monitor_instance.find('\\');
+        if (first != std::string::npos) {
+          const size_t second = monitor_instance.find('\\', first + 1);
+          identity.hardware_id = monitor_instance.substr(first + 1,
+            second == std::string::npos ? std::string::npos : second - first - 1);
+        }
+        RegCloseKey(key);
+        return identity;
+      }
+
+      // 判定「后端马上要动的那块设备」是不是本程序的。
+      // 通过条件：记录存在 + Stage=installed + 硬件 ID 段能在目标设备实例路径里对上。
+      bool sml_vdd_target_is_ours(std::string &target_id) {
+        target_id = display_device::find_device_by_friendlyname(ZAKO_NAME);
+        const auto identity = sml_read_vdd_identity();
+        if (!identity.record_found) {
+          BOOST_LOG(error) << kSmlVddGuardTag << "找不到本程序的虚拟显示设备记录（" << kSmlVddRegSource
+                           << " 缺失），拒绝任何虚拟显示动作";
+          return false;
+        }
+        if (!boost::iequals(identity.stage, "installed")) {
+          BOOST_LOG(error) << kSmlVddGuardTag << "记录状态不是 installed（Stage=" << identity.stage
+                           << "，来源 " << kSmlVddRegSource << "），拒绝任何虚拟显示动作";
+          return false;
+        }
+        if (identity.hardware_id.empty()) {
+          BOOST_LOG(error) << kSmlVddGuardTag << "记录里读不到硬件 ID（MonitorInstanceIds 缺失或格式不对，来源 "
+                           << kSmlVddRegSource << "），拒绝任何虚拟显示动作";
+          return false;
+        }
+        if (target_id.empty()) {
+          BOOST_LOG(error) << kSmlVddGuardTag << "当前枚举里没有本程序的虚拟显示设备（记录硬件ID="
+                           << identity.hardware_id << "）；不会创建或启用任何非本程序的虚拟显示器";
+          return false;
+        }
+        std::string normalized_target = target_id;
+        std::replace(normalized_target.begin(), normalized_target.end(), '#', '\\');
+        if (!boost::icontains(normalized_target, identity.hardware_id)) {
+          BOOST_LOG(error) << kSmlVddGuardTag << "目标设备 [" << target_id << "] 不是本程序的虚拟显示设备"
+                           << "（记录硬件ID=" << identity.hardware_id << "）；检测到其它厂商的虚拟显示驱动，"
+                           << "本程序不会使用它，也不做启用 / 禁用 / 切模式动作";
+          return false;
+        }
+        BOOST_LOG(info) << kSmlVddGuardTag << "目标检查通过: 设备实例路径=" << target_id
+                        << " 硬件ID=" << identity.hardware_id << " 记录来源=" << kSmlVddRegSource;
+        return true;
+      }
+    }  // namespace
+
     vdd_status_t
     get_vdd_status() {
       vdd_status_t status;
@@ -183,6 +281,11 @@ namespace display_device {
 
     bool
     set_hardware_cursor_enabled(bool enabled) {
+      // 0.3-41 P0：硬件光标也是驱动动作，先认设备。
+      std::string guard_target;
+      if (!sml_vdd_target_is_ours(guard_target)) {
+        return false;
+      }
       const wchar_t *command = enabled ? L"HARDWARECURSOR true" : L"HARDWARECURSOR false";
 
       switch (vdd_ioctl::send_command(command)) {
@@ -409,6 +512,11 @@ namespace display_device {
 
     set_vdd_result
     set_vdd_session_mode(const parsed_config_t &config, const VddSettings &settings) {
+      // 0.3-41 P0：SETMODES 是驱动动作，先认设备。
+      std::string guard_target;
+      if (!sml_vdd_target_is_ours(guard_target)) {
+        return set_vdd_result::failed;
+      }
       if (!config.resolution || !config.refresh_rate) {
         BOOST_LOG(debug) << "SETMODES skipped: session resolution or refresh rate is not set";
         return set_vdd_result::invalid_config;
@@ -509,6 +617,13 @@ namespace display_device {
 
     bool
     create_vdd_monitor(const std::string &client_identifier, const hdr_brightness_t &hdr_brightness, const physical_size_t &physical_size) {
+      // 0.3-41 P0：先认设备，再谈动作。目标不是本程序的一律拒绝（不创建、不 ping 驱动之外的动作）。
+      std::string guard_target;
+      if (!sml_vdd_target_is_ours(guard_target)) {
+        telemetry::driver_failed("vdd", "create", "VDD_TARGET_NOT_OURS");
+        return false;
+      }
+
       const auto status = get_vdd_status();
       if (!status.is_usable()) {
         const auto error_code = status.installed ? "VDD_DRIVER_UNAVAILABLE" : "VDD_DRIVER_NOT_INSTALLED";
@@ -586,6 +701,12 @@ namespace display_device {
 
     bool
     destroy_vdd_monitor() {
+      // 0.3-41 P0：不是本程序的设备，一律不碰（连销毁也不做），只记日志。
+      std::string guard_target;
+      if (!sml_vdd_target_is_ours(guard_target)) {
+        BOOST_LOG(info) << kSmlVddGuardTag << "跳过销毁动作：目标不属于本程序（原因见上一行）";
+        return true;
+      }
       // 如果VDD已不存在，直接返回成功
       if (find_device_by_friendlyname(ZAKO_NAME).empty()) {
         BOOST_LOG(debug) << "VDD设备已不存在，跳过销毁";
@@ -617,6 +738,11 @@ namespace display_device {
 
     void
     destroy_vdd_monitor_nolog() {
+      // 0.3-41 P0：同上，非本程序设备不碰。
+      std::string guard_target;
+      if (!sml_vdd_target_is_ours(guard_target)) {
+        return;
+      }
       (void) vdd_ioctl::send_command(L"DESTROYMONITOR");
     }
 
@@ -848,6 +974,11 @@ namespace display_device {
 
     bool
     ensure_vdd_extended_mode(const std::string &device_id, const std::vector<std::string> &physical_devices_to_preserve) {
+      // 0.3-41 P0：改拓扑会动到别人的虚拟屏，先认设备。
+      std::string guard_target;
+      if (!sml_vdd_target_is_ours(guard_target)) {
+        return false;
+      }
       if (device_id.empty()) {
         return false;
       }
@@ -942,6 +1073,11 @@ namespace display_device {
 
     bool
     set_hdr_state(bool enable_hdr) {
+      // 0.3-41 P0：HDR 状态写在虚拟显示器上，先认设备。
+      std::string guard_target;
+      if (!sml_vdd_target_is_ours(guard_target)) {
+        return false;
+      }
       auto vdd_device_id = find_device_by_friendlyname(ZAKO_NAME);
       if (vdd_device_id.empty()) {
         BOOST_LOG(info) << "未找到虚拟显示器设备，跳过HDR状态设置";
@@ -981,6 +1117,11 @@ namespace display_device {
     bool
     apply_vdd_prep(const std::string &vdd_device_id, parsed_config_t::vdd_prep_e vdd_prep,
       const boost::optional<device_info_map_t> &pre_vdd_devices) {
+      // 0.3-41 P0：vdd_prep 会改拓扑/模式，先认设备。
+      std::string guard_target;
+      if (!sml_vdd_target_is_ours(guard_target)) {
+        return false;
+      }
       if (vdd_device_id.empty()) {
         BOOST_LOG(info) << "VDD设备ID为空，跳过vdd_prep处理";
         return true;

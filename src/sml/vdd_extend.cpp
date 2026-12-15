@@ -1788,7 +1788,11 @@ namespace sml::vdd_extend {  // 内部回滚：调用方必须已持 g_mutex（�
                            << "，看门狗 "sv << timeout << "s（vdd_confirm_timeout_sec），助手硬上限 "sv << deadline << "s"sv;
       }
       g_dryrun = true;
-      const auto arm { pipe_call("arm", std::to_string(timeout) + "|" + std::to_string(deadline)) };
+      // 0.3-42 返工：演练标志必须一起下发。否则助手不知道自己在演练，到期照样真装回真改屏
+      // （上一版就是漏了这一句，V4 只有手工走管道才算演练，产品路径没通）。
+      const auto arm_spec { std::to_string(timeout) + "|" + std::to_string(deadline) + "|dryrun" };
+      const auto arm { pipe_call("arm", arm_spec) };
+      BOOST_LOG(warning) << "[VDD] dryrun: 下发助手 arm "sv << arm_spec << " → "sv << arm;
       const auto hg { arm.find("hotkey_guard=unavailable") != std::string::npos ? "unavailable"s : "ok"s };
       g_armed = true;
       g_confirmed = false;

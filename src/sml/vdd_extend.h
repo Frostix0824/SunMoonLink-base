@@ -66,9 +66,14 @@ namespace sml::vdd_extend {
   outcome_t
   confirm(int session, const std::string &first_frame_at);
 
-  /// 0.3-42：人工清除 vdd_needs_manual 标记（需 vdd_dev_mode=1；网页端另有发码路径）。
+  /**
+   * @brief 0.3-42c：人工清除 vdd_needs_manual 标记。两条通道任一满足即可：
+   *   - vdd_dev_mode=1（本机调试开关）；
+   *   - 回环请求 + 请求头 X-Sunshine-Local-Token 与本地令牌匹配（网页后台/本机脚本这条正规入口）。
+   * 不许把 dev_mode 当唯一通道 —— 它一旦从 conf 删掉，标记就再也清不掉了（v6 实测）。
+   */
   outcome_t
-  clear_manual(const std::string &reason);
+  clear_manual(const std::string &reason, bool local_token_ok);
 
   /// 回快照：回放分辨率/位置/主屏 → 禁用我们的设备 → 标记 clean。返回结果里有明确的一句结论。
   outcome_t

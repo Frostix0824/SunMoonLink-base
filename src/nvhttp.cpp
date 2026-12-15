@@ -57,6 +57,7 @@
 #include "hdr/session_target.h"
 #include "http_util.h"
 #include "httpcommon.h"
+#include "confighttp/local_auth_token.h"
 #include "image_enhancement/nr_defaults.h"
 #include "launch_splash/launch_splash.h"
 #include "logging.h"
@@ -1526,7 +1527,23 @@ namespace nvhttp {
         input = nlohmann::json::object();
       }
       const std::string reason { input.value("reason", std::string {}) };
-      const auto answer = sml::vdd_extend::clear_manual(reason);
+      // 0.3-42c E：清标记两条通道并列 —— 回环 + X-Sunshine-Local-Token 匹配（网页后台/本机脚本
+      // 的正规入口），或 vdd_dev_mode=1（本机调试开关）。只留 dev_mode 时，它一旦从 conf 删掉，
+      // 标记落下来就再也清不掉了（v6 实测 409 ERR|dev_mode_required）。
+      bool local_token_ok { false };
+      {
+        const auto peer = req->remote_endpoint().address();
+        const bool forwarded = req->header.find("x-forwarded-for") != req->header.end() ||
+                               req->header.find("forwarded") != req->header.end() ||
+                               req->header.find("x-real-ip") != req->header.end();
+        if (!forwarded && peer.is_loopback()) {
+          const auto token_range = req->header.equal_range(std::string { confighttp::local_auth_token::header_name });
+          if (token_range.first != token_range.second && confighttp::local_auth_token::matches(token_range.first->second)) {
+            local_token_ok = true;
+          }
+        }
+      }
+      const auto answer = sml::vdd_extend::clear_manual(reason, local_token_ok);
       resp->write(answer.ok ? web::StatusCode::ok : web::StatusCode::conflict, answer.to_json(), json_headers);
     };
     https_server.resource["^/sml/vdd/restore$"]["POST"] =

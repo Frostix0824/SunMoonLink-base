@@ -748,6 +748,18 @@ namespace {
     return index;
   }
 
+  /// 这块 GDI 屏背后还有没有「显示器记录」（EnumDisplayDevices 带 EDD_GET_DEVICE_INTERFACE_NAME）。
+  /// 真屏被摘下来（SetDisplayConfig 置非 ACTIVE）时记录还在；只有幽灵残留项会没有。
+  bool
+  has_monitor_record(const std::wstring &device) {
+    DISPLAY_DEVICEW mon {};
+    mon.cb = sizeof(mon);
+    if (!EnumDisplayDevicesW(device.c_str(), 0, &mon, EDD_GET_DEVICE_INTERFACE_NAME)) {
+      return false;
+    }
+    return mon.DeviceID[0] != L'\0';
+  }
+
   std::vector<screen_ex_t>
   capture(bool with_interface, bool include_detached = false) {
     std::vector<screen_ex_t> list;
@@ -805,10 +817,24 @@ namespace {
         // （Zako / GameViewer 等虚拟适配器残留 + 我们自己那块已禁用的设备）。把它们写进快照，
         // 恢复时就会去「装回」13 块不存在的屏（屏数变多还当成功），所以：模式查不到的摘屏一律不记，
         // 只记「真被用过、有原模式」的屏。
+        //
+        // 0.3-42c B：光看注册表模式还不够，也不能只看 CCD 路径表 —— A 机实测 QDC_ALL_PATHS 里
+        // 还给 \\.\DISPLAY3/4 留着两条非活动 path（带 2560x1600@180 的 target 模式），于是它们
+        // 既「在路径表里」又有模式，被当成被摘下的真屏写进快照；恢复时去 ChangeDisplaySettingsEx
+        // 装它们 → rc=-2 → 409 → needs_manual。
+        // 真正能把「真屏被摘下来」和「幽灵残留项」分开的判据是显示器记录：
+        // 真屏只是从桌面摘掉（SetDisplayConfig 清 ACTIVE），显示器记录还在；幽灵项背后没有显示器。
         if (!s.mode_ok) {
-          BOOST_LOG(debug) << "[VDD] 快照跳过幽灵屏 "sv << s.device << "（摘屏且查不到原模式，不写进快照）"sv;
+          BOOST_LOG(info) << "[VDD] skip ghost="sv << s.device << "（attached=0、不在 CCD 路径表、注册表也读不到模式，不写进会话快照）"sv;
           continue;
         }
+        if (!has_monitor_record(dd.DeviceName)) {
+          BOOST_LOG(info) << "[VDD] skip ghost="sv << s.device << "（attached=0、背后没有显示器记录：只剩残留注册表/CCD 模式，不写进会话快照）"sv;
+          continue;
+        }
+        BOOST_LOG(info) << "[VDD] 快照记入摘屏 "sv << s.device << "（模式来源="sv << s.mode_src << "，"
+                        << s.w << 'x' << s.h << '@' << s.hz << "，ccd 路径表命中="sv
+                        << (ccd.path_by_name.find(key) != ccd.path_by_name.end() ? "yes"sv : "no"sv) << "）"sv;
         s.x = 0;
         s.y = 0;
         s.primary = false;
@@ -821,6 +847,13 @@ namespace {
         }
       }
       list.push_back(s);
+    }
+    if (include_detached) {
+      std::ostringstream dbg;
+      for (const auto &s : list) {
+        dbg << ' ' << s.device << "(attached=" << (s.attached ? 1 : 0) << ",src=" << s.mode_src << ')';
+      }
+      BOOST_LOG(info) << "[VDD] 采集明细（含摘屏）n="sv << list.size() << ':' << dbg.str();
     }
     return list;
   }
@@ -910,7 +943,8 @@ namespace {
    *   - 头行补 screens_total= / screens_on=，at= / deviceState= / lastEnd= 语义不变。
    */
   std::string
-  serialize_snapshot(const std::vector<screen_ex_t> &screens, const std::string &device_state) {
+  serialize_snapshot(const std::vector<screen_ex_t> &screens, const std::string &device_state,
+                     const std::string &last_end = "dirty") {
     std::ostringstream os;
     std::size_t on { 0 };
     for (const auto &s : screens) {
@@ -920,7 +954,7 @@ namespace {
     }
     os << "at=" << now_stamp() << "\n";
     os << "deviceState=" << device_state << "\n";
-    os << "lastEnd=dirty\n";
+    os << "lastEnd=" << last_end << "\n";
     os << "screens_total=" << screens.size() << "\n";
     os << "screens_on=" << on << "\n";
     for (const auto &s : screens) {
@@ -1300,6 +1334,26 @@ namespace sml::vdd_extend {  // 内部回滚：调用方必须已持 g_mutex（�
       return g_armed_at;
     }
 
+    /// 0.3-42c F：交互会话里的热键守门进程（助手 --in-session hotkey-guard）收到
+    /// Ctrl+Alt+Shift+F 后写这个标记；host 在看门狗线程里看见就自己跑一遍完整恢复。
+    /// 为什么不让热键进程自己恢复：它在 session 1 只能改拓扑、写不了 host 日志，
+    /// 而「热键触发 → 强制 restore」这条必须能在 host 日志里对上账。
+    std::string
+    hotkey_marker_path() {
+      return assistant_root() + "\\hotkey.fired";
+    }
+
+    bool
+    take_hotkey_marker() {
+      std::error_code ec;
+      const auto path { hotkey_marker_path() };
+      if (!std::filesystem::exists(path, ec)) {
+        return false;
+      }
+      std::filesystem::remove(path, ec);
+      return true;
+    }
+
     /**
      * 看门狗：prepare 成功 arm 之后开始数秒，客户端 confirm 到了就 disarm。
      * 只管「需要兜底」的档（dryrun / 将来的独占），扩展档不 arm（否则正常长会话第 90 秒会被误恢复）。
@@ -1314,6 +1368,12 @@ namespace sml::vdd_extend {  // 内部回滚：调用方必须已持 g_mutex（�
       while (!g_watchdog_stop.load()) {
         if (!g_armed.load()) {
           BOOST_LOG(info) << "[VDD] watchdog: 会话已恢复，线程退出"sv;
+          return;
+        }
+        if (take_hotkey_marker()) {
+          BOOST_LOG(error) << "[VDD] hotkey: 用户强制恢复（交互会话内 Ctrl+Alt+Shift+F 已触发）"sv;
+          g_watchdog_stop = true;
+          (void) restore("hotkey");
           return;
         }
         const auto now { now_epoch() };
@@ -1345,6 +1405,11 @@ namespace sml::vdd_extend {  // 内部回滚：调用方必须已持 g_mutex（�
       g_watchdog_stop = true;
       std::this_thread::sleep_for(std::chrono::milliseconds(50));
       g_watchdog_stop = false;
+      // 上一轮残留的热键标记必须先清掉：否则新会话一 arm 就会被上一次的按键误恢复
+      {
+        std::error_code ec;
+        std::filesystem::remove(hotkey_marker_path(), ec);
+      }
       {
         std::lock_guard lock { g_watch_mutex };
         g_armed_at = now_stamp();
@@ -1550,7 +1615,16 @@ namespace sml::vdd_extend {  // 内部回滚：调用方必须已持 g_mutex（�
     }
 
     g_armed = true;
+    g_confirmed = false;
     clear_block();
+
+    // 0.3-42c A：真会话（extend）同样要 arm 看门狗、助手硬上限和交互会话里的热键守门。
+    // 以前只有 dryrun 分支 arm，extend 会话一旦客户端没首帧就永远留在扩展态：
+    // A 机实测 prepare 出 \\.\DISPLAY18 之后不 confirm，t+98s 仍 armed=1、屏不收回、日志一个字都没有。
+    const auto arm_spec { std::to_string(confirm_timeout_sec()) + "|" + std::to_string(arm_deadline_sec()) };
+    const auto arm_reply { pipe_call("arm", arm_spec) };
+    BOOST_LOG(info) << "[VDD] 真会话下发助手 arm "sv << arm_spec << " → "sv << arm_reply;
+    start_watchdog(confirm_timeout_sec());
     BOOST_LOG(info) << "[VDD] 会话准备完成：屏="sv << name << " "sv << width << 'x' << height << '@' << hz
                     << "，output_name="sv << id << "，主屏未改"sv;
     return ok("done", "屏=" + name + " " + std::to_string(width) + "x" + std::to_string(height) + "@" + std::to_string(hz)
@@ -1724,13 +1798,17 @@ namespace sml::vdd_extend {  // 内部回滚：调用方必须已持 g_mutex（�
   }
 
   outcome_t
-  clear_manual(const std::string &reason) {
+  clear_manual(const std::string &reason, bool local_token_ok) {
     if (reason.empty()) {
       return fail("clear-manual", "理由不能为空（这条要原样进日志）");
     }
-    if (!dev_mode()) {
+    // 0.3-42c E：两条通道并列，任一满足即可。只留 dev_mode 那一条时，vdd_dev_mode 一旦从 conf
+    // 删掉（现在就是删掉的），标记落下来就再也清不掉了 —— v6 实测 409 ERR|dev_mode_required。
+    if (!local_token_ok && !dev_mode()) {
+      BOOST_LOG(error) << "[VDD] clear-manual 被拒：既不是回环 + 本地 token，也没有 vdd_dev_mode=1"sv;
       return fail("clear-manual", "ERR|dev_mode_required: 网页/接口清标记需要本地 token 或 vdd_dev_mode=1");
     }
+    BOOST_LOG(info) << "[VDD] clear-manual 放行（"sv << (local_token_ok ? "本地 token" : "vdd_dev_mode=1") << "）reason="sv << reason;
     clear_needs_manual("manual API reason=" + reason);
     return ok("clear-manual", "人工标记已清（reason=" + reason + "）");
   }
@@ -1830,8 +1908,83 @@ namespace sml::vdd_extend {  // 内部回滚：调用方必须已持 g_mutex（�
       return o;
     }
 
+    // 0.3-42c D：恢复一律以「磁盘快照」为准。以前只用进程内存里的会话快照，把磁盘快照改干净
+    // 也不生效，只能重启 host 才回到 200 —— 内存与磁盘必须自洽，磁盘是唯一基线。
+    {
+      const auto disk { snapshot_from_assistant() };
+      if (!disk.empty()) {
+        g_snapshot_text = disk;
+      }
+    }
     if (g_snapshot_text.empty()) {
       g_snapshot_text = snapshot_from_assistant();
+    }
+
+    // 0.3-42c D：空转 restore 幂等。没有 armed 的会话、设备已经回到禁用态时，这条请求只做
+    // 「现状复核」：不装回任何屏、不写 needs_manual、不动 lastEnd，连调几次都返回 200 且状态不变。
+    // 以前这种请求照样跑全套复核，然后拿旧内存快照判「恢复失败」→ 写 needs_manual，
+    // 于是标记一落，客户端横幅再也回不来（v6 实测三次 409）。
+    if (!g_armed.load()) {
+      const auto st_idle { assistant_status() };
+      if (st_idle.reachable && st_idle.state == "disabled") {
+        const auto idle_entries { parse_snapshot(g_snapshot_text) };
+        int idle_want { 0 };
+        for (const auto &e : idle_entries) {
+          if (e.attached) {
+            ++idle_want;
+          }
+        }
+        const auto idle_now { capture(false, true) };
+        int idle_on { 0 };
+        for (const auto &s : idle_now) {
+          if (s.attached) {
+            ++idle_on;
+          }
+        }
+        const auto last_end { g_snapshot_text.find("lastEnd=clean") != std::string::npos ? "clean"s : "dirty"s };
+        // 现状与快照的「挂着哪些屏」逐块对得上 = 桌面本来就是快照要的样子：顺手把基线对齐成 clean，
+        // 否则一条 dirty 会永远挂在那里（启动自检每次都会来问一遍）。对不上就原样留着，不猜、不装回。
+        bool matched { !idle_entries.empty() };
+        std::string mismatch;
+        for (const auto &e : idle_entries) {
+          const auto hit { std::find_if(idle_now.begin(), idle_now.end(), [&](const screen_ex_t &s) { return lower(s.device) == lower(e.device); }) };
+          const bool actual { hit != idle_now.end() && hit->attached };
+          if (actual != e.attached) {
+            matched = false;
+            mismatch += e.device + "；";
+          }
+        }
+        for (const auto &s : idle_now) {
+          const auto known { std::any_of(idle_entries.begin(), idle_entries.end(), [&](const snapshot_entry_t &e) { return lower(e.device) == lower(s.device); }) };
+          if (s.attached && !known) {
+            matched = false;
+            mismatch += s.device + "（快照里没有）；";
+          }
+        }
+        std::string align_note { matched ? "（现状与快照逐块一致，基线已是 " + last_end + "，无需重写）"
+                                         : "（现状与快照对不上，基线保持 " + last_end + "，不装回也不写标记：" + mismatch + "）" };
+        if (matched && last_end == "dirty") {
+          const auto state_idle { st_idle.state };
+          const auto fresh { serialize_snapshot(idle_now, state_idle, "clean") };
+          const auto write { pipe_call("snapshot", base64_encode(fresh)) };
+          const auto reread { snapshot_file_text() };
+          const bool clean { reread.find("lastEnd=clean") != std::string::npos };
+          if (write.rfind("OK|", 0) == 0 && clean) {
+            g_snapshot_text = fresh;
+            align_note = "（现状与快照逐块一致，基线已对齐 lastEnd=clean，at 刷新为 " + now_stamp() + "）";
+            BOOST_LOG(info) << "[VDD] restore: 空转复核通过，快照基线已对齐 clean（屏数="sv << idle_now.size() << "）"sv;
+          }
+          else {
+            align_note = "（现状与快照一致但基线没能重写：" + write + "，保留 " + last_end + "）";
+          }
+        }
+        BOOST_LOG(info) << "[VDD] restore: 空转复核（why="sv << why << "，armed=0，state=disabled）不装回、不写 needs_manual；"
+                        << "桌面屏数="sv << idle_on << '/' << idle_want << "（当前采集 "sv << idle_now.size()
+                        << " 条），快照 lastEnd="sv << last_end << align_note;
+        auto o { ok("restore", "空转复核：设备已禁用、没有 armed 的会话，未做任何装回/回放") };
+        o.detail = "armed=0 state=disabled 桌面屏数=" + std::to_string(idle_on) + "/" + std::to_string(idle_want)
+                 + " 采集=" + std::to_string(idle_now.size()) + " lastEnd=" + last_end + " why=" + why;
+        return o;      }
     }
 
     const auto entries { parse_snapshot(g_snapshot_text) };
@@ -2047,18 +2200,29 @@ namespace sml::vdd_extend {  // 内部回滚：调用方必须已持 g_mutex（�
       }
       else {
         BOOST_LOG(info) << "[VDD] 会话恢复结果："sv << success_text;
-        // F2：只有真的验证通过才翻 clean；翻完必须回读确认落盘
-        const auto mark { pipe_call("mark_restored") };
+        // 0.3-42c C：恢复复核全过之后，把磁盘快照重写成「恢复后的现状」。
+        // 以前只把 lastEnd 翻 clean、正文还是「摘屏快照」，于是留下「快照记着摘屏 + clean」这种
+        // 自相矛盾的基线，下一轮 restore 必然误判（v6 实测就是这么来的）。
+        const auto state_now { assistant_status() };
+        const auto fresh { serialize_snapshot(now, state_now.reachable ? state_now.state : "disabled"s, "clean") };
+        const auto write { pipe_call("snapshot", base64_encode(fresh)) };
+        g_snapshot_text = fresh;
         const auto reread { snapshot_file_text() };
         const bool clean { reread.find("lastEnd=clean") != std::string::npos };
-        if (mark.rfind("OK|", 0) == 0 && clean) {
-          BOOST_LOG(info) << "[VDD] 快照已标记 clean 并回读确认（"sv << now_stamp() << "，快照首行="sv
-                          << reread.substr(0, reread.find('\n')) << ')';
+        const bool total_ok { reread.find("screens_total=" + std::to_string(now.size())) != std::string::npos };
+        if (write.rfind("OK|", 0) == 0 && clean && total_ok) {
+          BOOST_LOG(info) << "[VDD] 快照已按恢复后现状重写并回读确认（"sv << now_stamp() << "，首行="sv
+                          << reread.substr(0, reread.find('\n')) << "，屏数="sv << now.size()
+                          << "，lastEnd=clean）"sv;
         }
         else {
-          BOOST_LOG(warning) << "[VDD] 快照标记 clean 未能确认（mark="sv << mark << "，回读 lastEnd=clean? "sv
-                             << (clean ? "yes"sv : "no"sv) << "），保留 dirty 供下次自检重试"sv;
+          BOOST_LOG(warning) << "[VDD] 快照重写未能确认（write="sv << write << "，回读 lastEnd=clean? "sv
+                             << (clean ? "yes"sv : "no"sv) << "，screens_total 对得上? "sv
+                             << (total_ok ? "yes"sv : "no"sv) << "），保留 dirty 供下次自检重试"sv;
         }
+        // 会话真收尾了：把助手的硬上限一起放掉，别让它在 600s 后再自己恢复一遍
+        const auto disarm { pipe_call("disarm") };
+        BOOST_LOG(info) << "[VDD] 会话已收尾，助手 disarm → "sv << disarm;
       }
       auto o { ok("restore", headless ? "设备态已恢复；当前无交互会话，显示回放未完成" : "已恢复") };
       o.detail = success_detail;

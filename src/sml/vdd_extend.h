@@ -47,6 +47,29 @@ namespace sml::vdd_extend {
   outcome_t
   prepare_extend(int width, int height, int hz);
 
+  /**
+   * @brief 0.3-42：按 mode 分派的会话准备入口（extend / physlock / exclusive / dryrun）。
+   *
+   * - extend：走上面那条既有的扩展链路，不查会话资格（虚拟屏不关物理屏，没资格风险）。
+   * - physlock / exclusive：**先过独占资格闸门**（没有活动交互会话就拒绝），过了也仍然返回
+   *   ERR|unsupported —— 本卡不做独占实现，这两档只在 0.3-43/0.3-44 打开。
+   * - dryrun：演练入口，受 vdd_dev_mode=1 约束；只走「arm → 确认/超时 → 恢复」状态机，
+   *   不改任何显示拓扑，用来验证黑屏兜底本身。
+   */
+  outcome_t
+  prepare(const std::string &mode, int width, int height, int hz);
+
+  /**
+   * @brief 0.3-42：客户端首帧到达后的确认。看门狗 disarm，并把确认转发给助手（续它的硬上限）。
+   * 转发失败不改变「客户端已经有画面」这个事实：看门狗照样 disarm，但风险要写进日志。
+   */
+  outcome_t
+  confirm(int session, const std::string &first_frame_at);
+
+  /// 0.3-42：人工清除 vdd_needs_manual 标记（需 vdd_dev_mode=1；网页端另有发码路径）。
+  outcome_t
+  clear_manual(const std::string &reason);
+
   /// 回快照：回放分辨率/位置/主屏 → 禁用我们的设备 → 标记 clean。返回结果里有明确的一句结论。
   outcome_t
   restore(const std::string &why);

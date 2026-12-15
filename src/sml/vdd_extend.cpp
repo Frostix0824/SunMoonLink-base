@@ -12,10 +12,13 @@
 #include <cstring>
 #include <cwchar>
 #include <fstream>
+#include <filesystem>
 #include <iomanip>
+#include <map>
 #include <mutex>
 #include <sstream>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #include <windows.h>
@@ -66,6 +69,62 @@ namespace {
     const char *program_data { std::getenv("ProgramData") };
     const std::string base { program_data && *program_data ? program_data : "C:\\ProgramData" };
     return base + "\\SunMoonLink\\VddAssistant";
+  }
+
+  // ---------- 0.3-42：需要人工介入的标记（vdd_needs_manual）----------
+  // 恢复失败即停手，但必须让客户端 / 人看得见，否则就是「黑着没人管」。
+  // 落在一个文件里而不是内存里：host 崩了、重启了，这个标记要还在。
+  std::string
+  needs_manual_path() {
+    return assistant_root() + "\\needs-manual.txt";
+  }
+
+  bool
+  needs_manual(std::string &set_at) {
+    std::ifstream in(needs_manual_path(), std::ios::binary);
+    if (!in) {
+      return false;
+    }
+    std::string line;
+    while (std::getline(in, line)) {
+      if (line.rfind("set_at=", 0) == 0) {
+        set_at = line.substr(std::strlen("set_at="));
+      }
+    }
+    return true;
+  }
+
+  void
+  mark_needs_manual(const std::string &reason) {
+    std::string set_at;
+    if (needs_manual(set_at)) {
+      BOOST_LOG(warning) << "[VDD] 已存在人工标记（set_at="sv << set_at << "），不重复写"sv;
+      return;
+    }
+    std::ofstream out(needs_manual_path(), std::ios::binary | std::ios::trunc);
+    if (!out) {
+      BOOST_LOG(error) << "[VDD] 写人工标记失败（目录不可写）："sv << needs_manual_path();
+      return;
+    }
+    out << "set_at=" << now_stamp() << "\n";
+    out << "reason=" << reason << "\n";
+    out.close();
+    BOOST_LOG(error) << "[VDD] 已置人工标记 vdd_needs_manual=1（set_at="sv << now_stamp() << "，原因："sv << reason << "）"sv;
+  }
+
+  void
+  clear_needs_manual(const std::string &reason) {
+    std::string set_at;
+    if (!needs_manual(set_at)) {
+      return;
+    }
+    std::error_code ec;
+    std::filesystem::remove(needs_manual_path(), ec);
+    if (ec) {
+      BOOST_LOG(error) << "[VDD] 清人工标记失败（"sv << ec.message() << "）："sv << needs_manual_path();
+      return;
+    }
+    BOOST_LOG(info) << "[VDD] manual flag cleared: "sv << reason;
   }
 
   std::string
@@ -554,6 +613,9 @@ namespace {
 
   struct screen_ex_t : screen_t {
     std::string interface_path;  ///< \\?\DISPLAY#MTT1337#...#{guid}（monitor 接口，稳定）
+    bool attached { true };      ///< 是否挂在桌面上（0.3-42：被关掉的屏也要进快照，attached=0）
+    bool mode_ok { true };       ///< 宽高是不是真拿到了（拿不到才 false，绝不写 0/0/0）
+    std::string mode_src;        ///< ccd / registry / current / unknown（证据里要能看出模式从哪来）
   };
 
   DEVMODEW
@@ -581,30 +643,176 @@ namespace {
     return narrow;
   }
 
+  // ---------- CCD（QueryDisplayConfig / SetDisplayConfig）----------
+  // 只允许 SDC_USE_SUPPLIED_DISPLAY_CONFIG。SDC_ALLOW_CHANGES 等于让驱动替我们改拓扑，
+  // 失败了也看不出失败，本卡明令禁止（硬约束 4）。
+  constexpr UINT32 kQdcAllPaths { 0x00000001 };
+  constexpr UINT32 kQdcOnlyActivePaths { 0x00000002 };
+  constexpr UINT32 kSdcApply { 0x00000080 };
+  constexpr UINT32 kSdcUseSupplied { 0x00000200 };
+  constexpr UINT32 kSdcTopologySupplied { 0x00100000 };
+
+  struct ccd_view_t {
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths;
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes;
+  };
+
+  bool
+  ccd_query(UINT32 flags, ccd_view_t &out) {
+    out.paths.clear();
+    out.modes.clear();
+    for (int attempt = 0; attempt < 4; ++attempt) {
+      UINT32 npath { 0 };
+      UINT32 nmode { 0 };
+      if (GetDisplayConfigBufferSizes(flags, &npath, &nmode) != ERROR_SUCCESS) {
+        return false;
+      }
+      out.paths.assign(static_cast<std::size_t>(npath) + 8, DISPLAYCONFIG_PATH_INFO {});
+      out.modes.assign(static_cast<std::size_t>(nmode) + 8, DISPLAYCONFIG_MODE_INFO {});
+      const auto rc { QueryDisplayConfig(flags, &npath, out.paths.data(), &nmode, out.modes.data(), nullptr) };
+      if (rc == ERROR_SUCCESS) {
+        out.paths.resize(npath);
+        out.modes.resize(nmode);
+        return true;
+      }
+      if (rc != ERROR_INSUFFICIENT_BUFFER) {
+        BOOST_LOG(warning) << "[VDD] QueryDisplayConfig 失败 rc="sv << rc;
+        return false;
+      }
+    }
+    return false;
+  }
+
+  /// path → 桌面侧 GDI 设备名（\\.\DISPLAYn）。归属判定只认这个名字 + monitor 接口路径，不认序号。
+  std::string
+  ccd_source_gdi_name(const DISPLAYCONFIG_PATH_INFO &path) {
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME name {};
+    name.header.type = static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME);
+    name.header.size = sizeof(name);
+    name.header.adapterId = path.sourceInfo.adapterId;
+    name.header.id = path.sourceInfo.id;
+    if (DisplayConfigGetDeviceInfo(&name.header) != ERROR_SUCCESS) {
+      return {};
+    }
+    return narrow(name.viewGdiDeviceName);
+  }
+
+  bool
+  ccd_path_mode(const ccd_view_t &view, const DISPLAYCONFIG_PATH_INFO &path, int &w, int &h, int &hz) {
+    const auto idx { path.targetInfo.modeInfoIdx };
+    if (idx >= view.modes.size()) {
+      return false;
+    }
+    const auto &mi { view.modes[idx] };
+    if (mi.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_TARGET) {
+      return false;
+    }
+    w = static_cast<int>(mi.targetMode.targetVideoSignalInfo.activeSize.cx);
+    h = static_cast<int>(mi.targetMode.targetVideoSignalInfo.activeSize.cy);
+    const auto &rate { mi.targetMode.targetVideoSignalInfo.vSyncFreq };
+    hz = rate.Denominator ? static_cast<int>((rate.Numerator + rate.Denominator / 2) / rate.Denominator) : 0;
+    return w > 0 && h > 0;
+  }
+
+  /// 按 GDI 设备名索引 CCD 给出的模式与「存活 path」。只有还留在 CCD 里的屏才有 path，
+  /// 完全被系统摘掉的屏要靠注册表里的上次模式（见 capture）。
+  struct ccd_index_t {
+    bool ok { false };
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths;
+    std::map<std::string, std::tuple<int, int, int>> mode_by_name;
+    std::map<std::string, std::size_t> path_by_name;
+  };
+
+  ccd_index_t
+  ccd_index() {
+    ccd_index_t index;
+    ccd_view_t view;
+    if (!ccd_query(kQdcAllPaths, view)) {
+      return index;
+    }
+    index.ok = true;
+    index.paths = view.paths;
+    for (std::size_t i = 0; i < view.paths.size(); ++i) {
+      const auto name { ccd_source_gdi_name(view.paths[i]) };
+      if (name.empty()) {
+        continue;
+      }
+      index.path_by_name[lower(name)] = i;
+      int w { 0 };
+      int h { 0 };
+      int hz { 0 };
+      if (ccd_path_mode(view, view.paths[i], w, h, hz)) {
+        index.mode_by_name[lower(name)] = std::make_tuple(w, h, hz);
+      }
+    }
+    return index;
+  }
+
   std::vector<screen_ex_t>
-  capture(bool with_interface) {
+  capture(bool with_interface, bool include_detached = false) {
     std::vector<screen_ex_t> list;
+    const auto ccd { include_detached ? ccd_index() : ccd_index_t {} };
     for (DWORD i = 0;; ++i) {
       DISPLAY_DEVICEW dd {};
       dd.cb = sizeof(dd);
       if (!EnumDisplayDevicesW(nullptr, i, &dd, 0)) {
         break;
       }
-      if ((dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) == 0) {
-        continue;
-      }
-      DEVMODEW dm { new_devmode() };
-      if (!EnumDisplaySettingsW(dd.DeviceName, ENUM_CURRENT_SETTINGS, &dm)) {
+      const bool attached { (dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) != 0 };
+      if (!attached && !include_detached) {
         continue;
       }
       screen_ex_t s;
       s.device = narrow(dd.DeviceName);
-      s.w = static_cast<int>(dm.dmPelsWidth);
-      s.h = static_cast<int>(dm.dmPelsHeight);
-      s.hz = static_cast<int>(dm.dmDisplayFrequency);
-      s.x = dm.dmPosition.x;
-      s.y = dm.dmPosition.y;
-      s.primary = dm.dmPosition.x == 0 && dm.dmPosition.y == 0;
+      s.attached = attached;
+      if (attached) {
+        DEVMODEW dm { new_devmode() };
+        if (!EnumDisplaySettingsW(dd.DeviceName, ENUM_CURRENT_SETTINGS, &dm)) {
+          continue;
+        }
+        s.w = static_cast<int>(dm.dmPelsWidth);
+        s.h = static_cast<int>(dm.dmPelsHeight);
+        s.hz = static_cast<int>(dm.dmDisplayFrequency);
+        s.x = dm.dmPosition.x;
+        s.y = dm.dmPosition.y;
+        s.primary = dm.dmPosition.x == 0 && dm.dmPosition.y == 0;
+        s.mode_src = "current";
+      }
+      else {
+        // 被摘下来的屏：① CCD 里这条 path 的 targetInfo 原文 → ② 注册表里上次的模式 → ③ 都没有就 mode_ok=0
+        const auto key { lower(s.device) };
+        const auto ccd_hit { ccd.mode_by_name.find(key) };
+        if (ccd.ok && ccd_hit != ccd.mode_by_name.end()) {
+          s.w = std::get<0>(ccd_hit->second);
+          s.h = std::get<1>(ccd_hit->second);
+          s.hz = std::get<2>(ccd_hit->second);
+          s.mode_src = "ccd";
+        }
+        else {
+          DEVMODEW reg { new_devmode() };
+          if (EnumDisplaySettingsW(dd.DeviceName, ENUM_REGISTRY_SETTINGS, &reg) && reg.dmPelsWidth > 0 && reg.dmPelsHeight > 0) {
+            s.w = static_cast<int>(reg.dmPelsWidth);
+            s.h = static_cast<int>(reg.dmPelsHeight);
+            s.hz = static_cast<int>(reg.dmDisplayFrequency);
+            s.mode_src = "registry";
+          }
+          else {
+            s.mode_ok = false;
+            s.mode_src = "unknown";
+          }
+        }
+        // 0.3-42 实测（A 机 2026-12-15 15:2x）：全量枚举列出 15 条，其中 13 条是 0x0 的幽灵
+        // （Zako / GameViewer 等虚拟适配器残留 + 我们自己那块已禁用的设备）。把它们写进快照，
+        // 恢复时就会去「装回」13 块不存在的屏（屏数变多还当成功），所以：模式查不到的摘屏一律不记，
+        // 只记「真被用过、有原模式」的屏。
+        if (!s.mode_ok) {
+          BOOST_LOG(debug) << "[VDD] 快照跳过幽灵屏 "sv << s.device << "（摘屏且查不到原模式，不写进快照）"sv;
+          continue;
+        }
+        s.x = 0;
+        s.y = 0;
+        s.primary = false;
+      }
       if (with_interface) {
         DISPLAY_DEVICEW mon {};
         mon.cb = sizeof(mon);
@@ -696,18 +904,37 @@ namespace {
   }
 
   /**
-   * 快照正文 = 助手认的格式（screen=设备|W|H|Hz|X|Y|primary），
-   * 由 host（交互会话）采集，服务只落盘。
+   * 快照正文 = 助手认的格式。0.3-42 T01：改成「全屏集合」——
+   *   - 被关掉的屏（attached=0）也要有一行，否则独占一关屏，恢复时无从装回；
+   *   - 宽高绝不写 0/0/0：真拿不到模式才 mode_ok=0 且宽高留空；
+   *   - 头行补 screens_total= / screens_on=，at= / deviceState= / lastEnd= 语义不变。
    */
   std::string
   serialize_snapshot(const std::vector<screen_ex_t> &screens, const std::string &device_state) {
     std::ostringstream os;
+    std::size_t on { 0 };
+    for (const auto &s : screens) {
+      if (s.attached) {
+        ++on;
+      }
+    }
     os << "at=" << now_stamp() << "\n";
     os << "deviceState=" << device_state << "\n";
     os << "lastEnd=dirty\n";
+    os << "screens_total=" << screens.size() << "\n";
+    os << "screens_on=" << on << "\n";
     for (const auto &s : screens) {
-      os << "screen=" << s.device << '|' << s.w << '|' << s.h << '|' << s.hz << '|' << s.x << '|' << s.y
-         << '|' << (s.primary ? "primary" : "secondary") << "\n";
+      os << "screen=" << s.device << '|';
+      if (s.mode_ok) {
+        os << s.w << '|' << s.h << '|' << s.hz;
+      }
+      else {
+        os << "||";   // 模式未知：留空，不写 0（写 0 会被恢复链路当成「真模式 0x0」）
+      }
+      os << '|' << s.x << '|' << s.y << '|'
+         << (s.attached ? (s.primary ? "primary" : "secondary") : "off")
+         << "|attached=" << (s.attached ? 1 : 0)
+         << "|mode_ok=" << (s.mode_ok ? 1 : 0) << "\n";
     }
     return os.str();
   }
@@ -720,7 +947,22 @@ namespace {
     int x { 0 };
     int y { 0 };
     bool primary { false };
+    bool attached { true };   ///< 旧快照没有这一列 → 按 attached=1 处理（向后兼容）
+    bool mode_ok { true };    ///< 旧快照没有这一列 → 按 mode_ok=1 处理
   };
+
+  int
+  to_int_or_zero(const std::string &text) {
+    if (text.empty()) {
+      return 0;
+    }
+    try {
+      return std::stoi(text);
+    }
+    catch (const std::exception &) {
+      return 0;
+    }
+  }
 
   std::vector<snapshot_entry_t>
   parse_snapshot(const std::string &text) {
@@ -745,17 +987,26 @@ namespace {
         continue;
       }
       snapshot_entry_t e;
-      try {
-        e.device = fields[0];
-        e.w = std::stoi(fields[1]);
-        e.h = std::stoi(fields[2]);
-        e.hz = std::stoi(fields[3]);
-        e.x = std::stoi(fields[4]);
-        e.y = std::stoi(fields[5]);
-        e.primary = fields[6] == "primary";
+      e.device = fields[0];
+      e.w = to_int_or_zero(fields[1]);
+      e.h = to_int_or_zero(fields[2]);
+      e.hz = to_int_or_zero(fields[3]);
+      e.x = to_int_or_zero(fields[4]);
+      e.y = to_int_or_zero(fields[5]);
+      e.primary = fields[6] == "primary";
+      // 0.3-42 新列：attached= / mode_ok=。旧快照没有这两列 → 默认「挂着的、模式已知」。
+      for (std::size_t i = 7; i < fields.size(); ++i) {
+        if (fields[i].rfind("attached=", 0) == 0) {
+          e.attached = fields[i] != "attached=0";
+        }
+        else if (fields[i].rfind("mode_ok=", 0) == 0) {
+          e.mode_ok = fields[i] != "mode_ok=0";
+        }
       }
-      catch (const std::exception &) {
-        continue;
+      if (!e.mode_ok) {
+        e.w = 0;
+        e.h = 0;
+        e.hz = 0;
       }
       list.push_back(e);
     }
@@ -884,6 +1135,9 @@ namespace {
 
   std::mutex g_mutex;
   std::atomic_bool g_armed { false };
+  /// 0.3-42：演练模式（dryrun）。它不改任何拓扑，所以它的「恢复成功」不能拿来清人工标记
+  /// （那会造出一个假绿灯：下次真独占时以为环境是干净的）。
+  std::atomic_bool g_dryrun { false };
   std::string g_snapshot_text;
   std::string g_our_display;
   std::string g_target;
@@ -956,6 +1210,55 @@ namespace {
     }
     return {};
   }
+
+  // ---------- 0.3-42：配置读取（走 sunshine.conf，缺省用卡里定的默认值）----------
+  std::string
+  cfg_string(const std::string &key, const std::string &fallback) {
+    const auto snapshot { config::get_config_snapshot() };
+    if (!snapshot) {
+      return fallback;
+    }
+    const auto it { snapshot->find(key) };
+    return it == snapshot->end() || it->second.empty() ? fallback : it->second;
+  }
+
+  int
+  cfg_int(const std::string &key, int fallback) {
+    const auto raw { cfg_string(key, {}) };
+    if (raw.empty()) {
+      return fallback;
+    }
+    try {
+      return std::stoi(raw);
+    }
+    catch (...) {
+      BOOST_LOG(warning) << "[VDD] 配置 "sv << key << " 不是整数（"sv << raw << "），按默认 "sv << fallback << " 处理"sv;
+      return fallback;
+    }
+  }
+
+  /// 演练入口开关。默认 0：没开这个开关，任何 dryrun 请求都拒绝（防止线上被当成低配版独占用）。
+  bool
+  dev_mode() {
+    return cfg_int("vdd_dev_mode", 0) == 1;
+  }
+
+  /// 客户端确认超时（看门狗）：默认 90s，最小 30s。
+  int
+  confirm_timeout_sec() {
+    return std::max(30, cfg_int("vdd_confirm_timeout_sec", 90));
+  }
+
+  /// 助手硬上限：默认 600s，最小 30s；硬规则是必须严格大于看门狗，否则助手会先于看门狗恢复。
+  int
+  arm_deadline_sec() {
+    return std::max(30, cfg_int("vdd_arm_deadline_sec", 600));
+  }
+
+  long long
+  now_epoch() {
+    return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+  }
 }  // namespace
 
 namespace sml::vdd_extend {  // 内部回滚：调用方必须已持 g_mutex（见下方实现处的说明，别在锁内再调可重入不了的 restore）。
@@ -979,6 +1282,85 @@ namespace sml::vdd_extend {  // 内部回滚：调用方必须已持 g_mutex（�
   armed() {
     return g_armed.load();
   }
+
+  // ---------- 0.3-42 T04：确认 / 看门狗 / 心跳 ----------
+  namespace {
+    /// 客户端首帧到了没有。看门狗只在它为 false 时开枪。
+    std::atomic_bool g_confirmed { false };
+    /// 线程退出信号：restore 完成、或新一次 arm 抢占时置位。
+    std::atomic_bool g_watchdog_stop { true };
+    /// armedAt 原文，给日志用（watchdog 线索要能对上快照时间）。
+    std::mutex g_watch_mutex;
+    std::string g_armed_at;
+    long long g_armed_epoch { 0 };
+
+    std::string
+    armed_at() {
+      std::lock_guard lock { g_watch_mutex };
+      return g_armed_at;
+    }
+
+    /**
+     * 看门狗：prepare 成功 arm 之后开始数秒，客户端 confirm 到了就 disarm。
+     * 只管「需要兜底」的档（dryrun / 将来的独占），扩展档不 arm（否则正常长会话第 90 秒会被误恢复）。
+     * 这条线程同时兼职心跳：confirm 之后每 30s 给助手发一次，续它的硬上限，
+     * 否则助手 600s 到点会把正在用的人踢下线。
+     */
+    void
+    watchdog_loop(int timeout_sec, std::string at, long long epoch) {
+      const auto deadline { epoch + timeout_sec };
+      BOOST_LOG(warning) << "[VDD] watchdog: 已 arm（armedAt="sv << at << "，"sv << timeout_sec << "s 内等首帧确认）"sv;
+      auto last_beat { now_epoch() };
+      while (!g_watchdog_stop.load()) {
+        if (!g_armed.load()) {
+          BOOST_LOG(info) << "[VDD] watchdog: 会话已恢复，线程退出"sv;
+          return;
+        }
+        const auto now { now_epoch() };
+        if (g_confirmed.load()) {
+          // 已确认：看门狗杀青，改当心跳泵
+          if (now - last_beat >= 30) {
+            const auto beat { pipe_call("heartbeat") };
+            last_beat = now;
+            if (beat.rfind("OK|", 0) != 0) {
+              BOOST_LOG(warning) << "[VDD] heartbeat: 转发助手失败（"sv << beat << "），下一轮再试"sv;
+            }
+          }
+          std::this_thread::sleep_for(std::chrono::milliseconds(500));
+          continue;
+        }
+        if (now >= deadline) {
+          BOOST_LOG(error) << "[VDD] watchdog: "sv << timeout_sec << "s 未收到会话确认，强制恢复（armedAt="sv << at << ')';
+          g_watchdog_stop = true;
+          (void) restore("watchdog:timeout");
+          return;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+      }
+    }
+
+    /// 每次 arm 都要先停掉上一轮的线程，避免两条看门狗互相打架（restore 两次）。
+    void
+    start_watchdog(int timeout_sec) {
+      g_watchdog_stop = true;
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      g_watchdog_stop = false;
+      {
+        std::lock_guard lock { g_watch_mutex };
+        g_armed_at = now_stamp();
+        g_armed_epoch = now_epoch();
+      }
+      const auto at { armed_at() };
+      const auto epoch { g_armed_epoch };
+      std::thread { [timeout_sec, at, epoch] { watchdog_loop(timeout_sec, at, epoch); } }.detach();
+    }
+
+    /// 正常恢复/回滚后调用：线程看到 g_armed=false 会自己走。
+    void
+    stop_watchdog() {
+      g_watchdog_stop = true;
+    }
+  }  // namespace
 
   outcome_t
   status() {
@@ -1010,10 +1392,15 @@ namespace sml::vdd_extend {  // 内部回滚：调用方必须已持 g_mutex（�
     const auto id { name.empty() ? std::string {} : device_id_of(name) };
 
     auto o { ok("status", st.raw) };
+    std::string manual_at;
+    const bool manual { needs_manual(manual_at) };
     o.detail = "state=" + st.state + " display=" + (name.empty() ? "（未在桌面出现）" : name)
              + " deviceId=" + (id.empty() ? "（未解析）" : id)
              + " output_name=" + (output_name.empty() ? "（空）" : output_name)
-             + " armed=" + (g_armed.load() ? "1" : "0");
+             + " armed=" + (g_armed.load() ? "1" : "0")
+             // 0.3-42 T02.5：客户端横幅只认这两个字段，别让它去猜文件在哪
+             + " vdd_needs_manual=" + (manual ? "1" : "0")
+             + " set_at=" + (manual ? manual_at : "none"s);
     return o;
   }
 
@@ -1052,7 +1439,8 @@ namespace sml::vdd_extend {  // 内部回滚：调用方必须已持 g_mutex（�
     }
 
     // 2) 快照（host 在交互会话里采集，交给服务落盘）
-    const auto before { capture(true) };
+    //    0.3-42 T01：这里必须把「被关掉的屏」（attached=0）一起记下来，否则独占一关屏就无从装回。
+    const auto before { capture(true, true) };
     if (before.empty()) {
       return fail("snapshot", "交互会话采集到 0 块屏，拒绝产出空快照");
     }
@@ -1169,10 +1557,255 @@ namespace sml::vdd_extend {  // 内部回滚：调用方必须已持 g_mutex（�
                         + " output_name=" + id + " 主屏=物理屏（未改）");
   }
 
+  // ---------- 0.3-42 T02：把「被关掉的屏」装回来 ----------
+
+  /**
+   * 只套模式、不改位置：装回来的屏在快照里 x/y 是 0（它当时压根不在桌面上），
+   * 拿 0,0 去摆位会和主屏打架，所以这一步只给模式，位置交给系统按拓扑排。
+   */
+  replay_t
+  apply_mode_only(const snapshot_entry_t &e) {
+    if (!e.mode_ok || e.w <= 0 || e.h <= 0) {
+      BOOST_LOG(info) << "[VDD] 回放 "sv << e.device << " 原模式未知（mode_ok=0），只装回不套模式"sv;
+      return replay_t::unchanged;
+    }
+    DEVMODEW dm { new_devmode() };
+    dm.dmPelsWidth = static_cast<DWORD>(e.w);
+    dm.dmPelsHeight = static_cast<DWORD>(e.h);
+    dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
+    if (e.hz > 0) {
+      dm.dmDisplayFrequency = static_cast<DWORD>(e.hz);
+      dm.dmFields |= DM_DISPLAYFREQUENCY;
+    }
+    const auto rc { ChangeDisplaySettingsExW(widen(e.device).c_str(), &dm, nullptr, CDS_UPDATEREGISTRY, nullptr) };
+    BOOST_LOG(info) << "[VDD] 回放 装回后套模式 "sv << e.device << " → "sv << e.w << 'x' << e.h << '@' << e.hz
+                    << " rc="sv << rc << "（不改位置）"sv;
+    return rc == DISP_CHANGE_SUCCESSFUL ? replay_t::applied : replay_t::failed;
+  }
+
+  /**
+   * 把快照里 attached=0 的屏装回桌面。
+   * ① 主路：SetDisplayConfig —— QDC_ALL_PATHS 取全路径，把目标 path 置 ACTIVE，其余原样。
+   *    只用 SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_TOPOLOGY_SUPPLIED，绝不用 ALLOW_CHANGES。
+   * ② 副路：CCD 里已经没有这条 path 的屏（被系统彻底摘掉），用快照模式调一次 ChangeDisplaySettingsEx 重挂。
+   * ③ 复核：重新采集，数一数真回来了几块。回来不够就是失败，调用方不许报「已恢复」。
+   * @return 真的重新挂到桌面上的块数
+   */
+  int
+  attach_missing_screens(const std::vector<snapshot_entry_t> &entries, const std::string &our_name, std::string &note) {
+    std::ostringstream os;
+    std::vector<const snapshot_entry_t *> wanted;
+    const auto on_now { capture(false) };
+    for (const auto &e : entries) {
+      if (e.attached) {
+        continue;
+      }
+      if (!our_name.empty() && lower(e.device) == lower(our_name)) {
+        continue;   // 我方虚拟屏不装回（马上要禁用）
+      }
+      const auto hit { std::find_if(on_now.begin(), on_now.end(), [&](const screen_ex_t &s) { return lower(s.device) == lower(e.device); }) };
+      if (hit == on_now.end()) {
+        wanted.push_back(&e);
+      }
+    }
+    if (wanted.empty()) {
+      note = "无需装回（快照里没有被摘下的屏，或它们已经挂着了）";
+      return 0;
+    }
+
+    ccd_view_t view;
+    if (!ccd_query(kQdcAllPaths, view)) {
+      os << "① QueryDisplayConfig(QDC_ALL_PATHS) 失败";
+    }
+    else {
+      std::vector<std::size_t> hit_idx;
+      for (const auto *e : wanted) {
+        for (std::size_t i = 0; i < view.paths.size(); ++i) {
+          if (lower(ccd_source_gdi_name(view.paths[i])) == lower(e->device)) {
+            hit_idx.push_back(i);
+            break;
+          }
+        }
+      }
+      if (hit_idx.empty()) {
+        os << "① SetDisplayConfig 跳过（CCD 里找不到这些屏的 path）";
+      }
+      else {
+        for (const auto idx : hit_idx) {
+          // ACTIVE 记在 path 上（DISPLAYCONFIG_PATH_INFO.flags），targetInfo 没有 flags 成员
+          view.paths[idx].flags |= DISPLAYCONFIG_PATH_ACTIVE;
+        }
+        const auto rc { SetDisplayConfig(static_cast<UINT32>(view.paths.size()), view.paths.data(),
+                                         static_cast<UINT32>(view.modes.size()), view.modes.data(),
+                                         kSdcApply | kSdcUseSupplied | kSdcTopologySupplied) };
+        os << "① SetDisplayConfig rc=" << rc << " 目标=" << hit_idx.size();
+        if (rc != ERROR_SUCCESS) {
+          os << "（非 0，转 ② 逐块重挂）";
+        }
+      }
+    }
+
+    auto is_on = [](const std::vector<screen_ex_t> &list, const std::string &device) {
+      return std::any_of(list.begin(), list.end(), [&](const screen_ex_t &s) { return lower(s.device) == lower(device); });
+    };
+    auto after { capture(false) };
+    for (const auto *e : wanted) {
+      if (is_on(after, e->device)) {
+        continue;
+      }
+      if (!e->mode_ok || e->w <= 0 || e->h <= 0) {
+        os << "；② " << e->device << " 原模式未知（mode_ok=0），无法重挂";
+        continue;
+      }
+      DEVMODEW dm { new_devmode() };
+      dm.dmPelsWidth = static_cast<DWORD>(e->w);
+      dm.dmPelsHeight = static_cast<DWORD>(e->h);
+      dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
+      if (e->hz > 0) {
+        dm.dmDisplayFrequency = static_cast<DWORD>(e->hz);
+        dm.dmFields |= DM_DISPLAYFREQUENCY;
+      }
+      const auto rc { ChangeDisplaySettingsExW(widen(e->device).c_str(), &dm, nullptr, CDS_UPDATEREGISTRY, nullptr) };
+      os << "；② " << e->device << " ChangeDisplaySettingsEx rc=" << rc;
+      if (rc == DISP_CHANGE_SUCCESSFUL) {
+        (void) apply_all();
+      }
+      after = capture(false);
+    }
+
+    int attached { 0 };
+    for (const auto *e : wanted) {
+      if (is_on(after, e->device)) {
+        ++attached;
+      }
+    }
+    os << "；装回后 attached=" << attached << '/' << wanted.size();
+    note = os.str();
+    BOOST_LOG(info) << "[VDD] restore: 装回屏 "sv << note;
+    return attached;
+  }
+
   outcome_t
   restore(const std::string &why) {
     std::lock_guard lock { g_mutex };
     return restore_locked(why);
+  }
+
+  // ---------- 0.3-42 T04：确认 / 人工清标记 ----------
+
+  outcome_t
+  confirm(int session, const std::string &first_frame_at) {
+    if (!g_armed.load()) {
+      BOOST_LOG(warning) << "[VDD] confirm: 收到确认但当前未 armed（session="sv << session << "），忽略"sv;
+      return fail("confirm", "当前没有 armed 的会话（可能已恢复，或还没 prepare）");
+    }
+    // 客户端已经有首帧了，这是事实：哪怕转发助手失败，看门狗也必须 disarm，否则会在第 90 秒把
+    // 一个正常会话的屏给恢复掉（v2 评审里那条硬伤）。
+    g_confirmed = true;
+
+    std::string reply;
+    for (int i = 0; i < 3; ++i) {
+      reply = pipe_call("confirm", std::to_string(session) + "|" + first_frame_at);
+      if (reply.rfind("OK|", 0) == 0) {
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    }
+    if (reply.rfind("OK|", 0) != 0) {
+      BOOST_LOG(error) << "[VDD] confirm: 转发助手失败 "sv << reply << "，看门狗已 disarm，助手 deadline 仍生效（"sv
+                       << arm_deadline_sec() << "s），风险已记录"sv;
+      auto o { ok("confirm", "看门狗已 disarm（转发助手失败，助手硬上限仍在）") };
+      o.detail = reply;
+      return o;
+    }
+    BOOST_LOG(info) << "[VDD] confirm: 会话 "sv << session << " 首帧已到（"sv << first_frame_at
+                    << "），看门狗已 disarm，助手硬上限已续"sv;
+    return ok("confirm", "看门狗已 disarm，助手确认已收到");
+  }
+
+  outcome_t
+  clear_manual(const std::string &reason) {
+    if (reason.empty()) {
+      return fail("clear-manual", "理由不能为空（这条要原样进日志）");
+    }
+    if (!dev_mode()) {
+      return fail("clear-manual", "ERR|dev_mode_required: 网页/接口清标记需要本地 token 或 vdd_dev_mode=1");
+    }
+    clear_needs_manual("manual API reason=" + reason);
+    return ok("clear-manual", "人工标记已清（reason=" + reason + "）");
+  }
+
+  // ---------- 0.3-42 T03 + T04：按 mode 分派的准备入口 ----------
+
+  outcome_t
+  prepare(const std::string &raw_mode, int width, int height, int hz) {
+    auto mode { raw_mode };
+    std::transform(mode.begin(), mode.end(), mode.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (mode.empty()) {
+      mode = "extend";
+    }
+
+    if (mode == "physlock" || mode == "exclusive") {
+      // T03.2：两条错误必须可区分——资格不过报 no_interactive_session，资格过了报 unsupported。
+      const auto probe { pipe_call("check_session") };
+      if (probe.rfind("OK|", 0) != 0) {
+        BOOST_LOG(error) << "[VDD] 独占资格闸门未过（mode="sv << mode << " step=session）："sv << probe;
+        auto o { fail("session", probe) };
+        o.detail = "目标机没有已登录的桌面会话，独占类模式不可用";
+        return o;
+      }
+      BOOST_LOG(error) << "[VDD] 独占资格闸门已过但本卡不实现（mode="sv << mode << " step=unsupported，"sv << probe << ')';
+      return fail("unsupported", "ERR|unsupported: 独占模式未在本卡开工");
+    }
+
+    if (mode == "dryrun") {
+      if (!dev_mode()) {
+        BOOST_LOG(error) << "[VDD] dryrun 被拒：vdd_dev_mode=0"sv;
+        return fail("dryrun", "ERR|dryrun_disabled: 演练模式未开启（vdd_dev_mode=0）");
+      }
+      const int timeout { confirm_timeout_sec() };
+      const int deadline { arm_deadline_sec() };
+      if (deadline <= timeout) {
+        BOOST_LOG(error) << "[VDD] dryrun 被拒：deadline="sv << deadline << "s 不大于看门狗 "sv << timeout << "s"sv;
+        return fail("dryrun", "ERR|deadline_not_greater_than_watchdog（deadline=" + std::to_string(deadline)
+                               + "s，看门狗=" + std::to_string(timeout) + "s）");
+      }
+      {
+        std::lock_guard lock { g_mutex };
+        g_dryrun = false;   // 采快照期间别让 restore 走演练短路
+        const auto before { capture(true, true) };
+        if (before.empty()) {
+          return fail("snapshot", "交互会话采集到 0 块屏，拒绝产出空快照");
+        }
+        g_snapshot_text = serialize_snapshot(before, "dryrun");
+        int on { 0 };
+        for (const auto &s : before) {
+          if (s.attached) {
+            ++on;
+          }
+        }
+        BOOST_LOG(warning) << "[VDD] dryrun: 演练模式（不改任何拓扑）屏数="sv << on << '/' << before.size()
+                           << "，看门狗 "sv << timeout << "s（vdd_confirm_timeout_sec），助手硬上限 "sv << deadline << "s"sv;
+      }
+      g_dryrun = true;
+      const auto arm { pipe_call("arm", std::to_string(timeout) + "|" + std::to_string(deadline)) };
+      const auto hg { arm.find("hotkey_guard=unavailable") != std::string::npos ? "unavailable"s : "ok"s };
+      g_armed = true;
+      g_confirmed = false;
+      start_watchdog(timeout);
+      BOOST_LOG(warning) << "[VDD] dryrun: 状态机已 armed（助手="sv << arm << "，hotkey_guard="sv << hg << "）"sv;
+      auto o { ok("done", "演练：已 armed（不改任何拓扑）看门狗=" + std::to_string(timeout) + "s") };
+      o.detail = "mode=dryrun assistant=" + arm + " hotkey_guard=" + hg;
+      return o;
+    }
+
+    if (mode == "extend") {
+      // 扩展档不查会话资格：它不关物理屏，没资格风险（v3 评审定的口径）
+      return prepare_extend(width, height, hz);
+    }
+
+    BOOST_LOG(error) << "[VDD] 未知 mode："sv << raw_mode;
+    return fail("mode", "未知 mode：" + raw_mode + "（只支持 extend / physlock / exclusive / dryrun）");
   }
 
   /// 内部实现：调用方必须已经持有 g_mutex。
@@ -1180,6 +1813,18 @@ namespace sml::vdd_extend {  // 内部回滚：调用方必须已持 g_mutex（�
   /// 会把自己锁死：0.3-41 收尾第一次实测 hz=999 就是这么挂住的，请求 90 秒超时、设备留在启用态）。
   outcome_t
   restore_locked(const std::string &why) {
+
+    // 0.3-42：演练模式一律不动拓扑。它的作用是验证「兜底链路会不会被触发、日志对不对」，
+    // 一旦它真去改屏，演练就变成了新的黑屏风险。所以这里最早返回。
+    if (g_dryrun.load()) {
+      BOOST_LOG(warning) << "[VDD] dryrun: 演练模式，跳过全部拓扑操作（why="sv << why << "），屏与设备一律不动"sv;
+      g_armed = false;
+      g_confirmed = false;
+      stop_watchdog();
+      auto o { ok("restore", "演练模式：兜底链路已触发，未改动任何显示拓扑") };
+      o.detail = "dryrun=1 why=" + why;
+      return o;
+    }
 
     if (g_snapshot_text.empty()) {
       g_snapshot_text = snapshot_from_assistant();
@@ -1191,6 +1836,25 @@ namespace sml::vdd_extend {  // 内部回滚：调用方必须已持 g_mutex（�
     // 责任矩阵：拓扑/分辨率/位置只能由交互会话回放。服务在 session 0 时 EnumDisplayDevices 返回 0 块屏
     // （0.3-41 已证），据此判定「没有可用的交互会话」，别把 0 块屏当失败去报警。
     const bool headless { present.empty() };
+
+    // 0.3-42 T02：恢复顺序固定 装回屏 → 套模式 → apply_all → 复核。
+    // 装回必须排最前面：已从桌面摘下来的屏，ChangeDisplaySettingsEx 改不动，只有 SetDisplayConfig 能拉回来。
+    int attach_total { 0 };
+    for (const auto &e : entries) {
+      if (!e.attached) {
+        ++attach_total;
+        // 我方虚拟屏不算「被摘下的物理屏」：它本来就要禁用
+        if (!our_name.empty() && lower(e.device) == lower(our_name)) {
+          --attach_total;
+        }
+      }
+    }
+    std::string attach_note { "跳过（当前没有交互会话，拓扑回放做不了）" };
+    int attach_ok { 0 };
+    if (!headless && attach_total > 0) {
+      attach_ok = attach_missing_screens(entries, our_name, attach_note);
+    }
+    const auto present_now { headless ? std::vector<screen_ex_t> {} : capture(false) };
 
     // 回放计数：一条回放行 = 一项。applied / unchanged / missing / own / failed 五类之和必须等于行数，
     // 不许再出现「有一条回放行，但回放项=0」这种对不上的账（0.3-41 真机日志里就出现过）。
@@ -1207,7 +1871,37 @@ namespace sml::vdd_extend {  // 内部回滚：调用方必须已持 g_mutex（�
     long commit_rc { DISP_CHANGE_SUCCESSFUL };
 
     if (!headless) {
+      // 装回来的屏：先只套模式（位置交给系统按拓扑排），失败照样计数，不许当成功
+      if (attach_ok > 0) {
+        for (const auto &e : entries) {
+          if (e.attached) {
+            continue;
+          }
+          if (!our_name.empty() && lower(e.device) == lower(our_name)) {
+            continue;
+          }
+          const auto hit { std::find_if(present_now.begin(), present_now.end(), [&](const screen_ex_t &s) { return lower(s.device) == lower(e.device); }) };
+          if (hit == present_now.end()) {
+            continue;
+          }
+          ++replay.lines;
+          if (apply_mode_only(e) == replay_t::failed) {
+            ++replay.failed;
+          }
+          else {
+            ++replay.applied;
+          }
+        }
+      }
       for (const auto &e : entries) {
+        if (!e.attached) {
+          // 快照里本来就关着的屏：装回由 attach_missing_screens 负责，这里不摆位
+          if (!our_name.empty() && lower(e.device) == lower(our_name)) {
+            ++replay.lines;
+            ++replay.own;
+          }
+          continue;
+        }
         if (!our_name.empty() && lower(e.device) == lower(our_name)) {
           // 我方那块马上要禁用，不给它摆位；但必须留一行，免得账对不上
           BOOST_LOG(info) << "[VDD] 回放 跳过 "sv << e.device << "（我方虚拟屏，即将禁用，不摆位）"sv;
@@ -1215,8 +1909,8 @@ namespace sml::vdd_extend {  // 内部回滚：调用方必须已持 g_mutex（�
           ++replay.own;
           continue;
         }
-        const auto hit { std::find_if(present.begin(), present.end(), [&](const screen_ex_t &s) { return lower(s.device) == lower(e.device); }) };
-        if (hit == present.end()) {
+        const auto hit { std::find_if(present_now.begin(), present_now.end(), [&](const screen_ex_t &s) { return lower(s.device) == lower(e.device); }) };
+        if (hit == present_now.end()) {
           BOOST_LOG(info) << "[VDD] 回放 跳过 "sv << e.device << "（快照里有这块屏，当前桌面上没有）"sv;
           ++replay.lines;
           ++replay.missing;
@@ -1269,13 +1963,45 @@ namespace sml::vdd_extend {  // 内部回滚：调用方必须已持 g_mutex（�
       const auto instance { recorded_instance_id() };
       problem = instance.empty() ? -1 : device_problem_code(instance);
     }
-    const auto now { headless ? std::vector<screen_ex_t> {} : capture(false) };
-    const auto primary_now { std::find_if(now.begin(), now.end(), [](const screen_ex_t &s) { return s.primary; }) };
+    const auto now { headless ? std::vector<screen_ex_t> {} : capture(false, true) };
+    const auto primary_now { std::find_if(now.begin(), now.end(), [](const screen_ex_t &s) { return s.primary && s.attached; }) };
     const auto primary_snap { std::find_if(entries.begin(), entries.end(), [](const snapshot_entry_t &e) { return e.primary; }) };
-    const bool count_ok { static_cast<int>(now.size()) == static_cast<int>(entries.size()) };
+    int want_on { 0 };
+    int now_on { 0 };
+    for (const auto &e : entries) {
+      if (e.attached) {
+        ++want_on;
+      }
+    }
+    for (const auto &s : now) {
+      if (s.attached) {
+        ++now_on;
+      }
+    }
+    // 0.3-42 T02：复核口径 = 屏数 + 每块 attached + 主屏唯一，三条全过才算真恢复。
+    // 逐块比对，多出来的屏同样算失败（不许把「屏数变多」当成功）。
+    std::string attached_mismatch;
+    if (!headless) {
+      for (const auto &e : entries) {
+        if (!our_name.empty() && lower(e.device) == lower(our_name)) {
+          continue;
+        }
+        const auto hit { std::find_if(now.begin(), now.end(), [&](const screen_ex_t &s) { return lower(s.device) == lower(e.device); }) };
+        const bool actual { hit != now.end() && hit->attached };
+        if (actual != e.attached) {
+          attached_mismatch += e.device + (e.attached ? " 期望 attached=1 实际 0；"s : " 期望 attached=0 实际 1；"s);
+        }
+      }
+    }
+    const bool count_ok { static_cast<int>(now_on) == want_on };
+    const bool attached_ok { attached_mismatch.empty() };
     const bool primary_ok { primary_snap == entries.end() || (primary_now != now.end() && lower(primary_now->device) == lower(primary_snap->device)) };
+    const bool attach_ok_all { attach_ok >= attach_total };
 
     g_armed = false;
+    // 0.3-42：恢复一结束，看门狗和心跳泵都该收摊（否则下一轮会话会被上一轮的心跳搅浑）
+    g_confirmed = false;
+    stop_watchdog();
 
     bool verified { false };
     std::string success_text;
@@ -1292,17 +2018,22 @@ namespace sml::vdd_extend {  // 内部回滚：调用方必须已持 g_mutex（�
     }
     else {
       // failed==0 与 commit 成功是硬条件：回放真要动却动不了，就不许当「已恢复」。
-      verified = disabled && count_ok && primary_ok && replay.failed == 0 && !commit_failed;
+      // 0.3-42 追加：被摘下的屏必须全部装回（attach_ok == attach_total），attached 逐块对得上。
+      verified = disabled && count_ok && attached_ok && primary_ok && replay.failed == 0 && !commit_failed && attach_ok_all;
       if (verified) {
-        success_text = "已恢复（why=" + why + "，屏数=" + std::to_string(now.size())
+        success_text = "已恢复（why=" + why + "，屏数=" + std::to_string(now_on) + "/" + std::to_string(want_on)
                      + "，主屏=" + (primary_now != now.end() ? primary_now->device : "无"s)
+                     + "，装回=" + std::to_string(attach_ok) + "/" + std::to_string(attach_total)
                      + "，回放行=" + std::to_string(replay.lines) + "（应用=" + std::to_string(replay.applied)
                      + "，无需变更=" + std::to_string(replay.unchanged) + "，失败=" + std::to_string(replay.failed)
                      + "，未找到=" + std::to_string(replay.missing) + "，跳过我方=" + std::to_string(replay.own)
                      + "），设备=" + disable_reply + "）";
-        success_detail = "屏数=" + std::to_string(now.size()) + " 主屏=" + (primary_now != now.end() ? primary_now->device : "无"s)
+        success_detail = "屏数=" + std::to_string(now_on) + "/" + std::to_string(want_on)
+                       + " 主屏=" + (primary_now != now.end() ? primary_now->device : "无"s)
+                       + " 装回=" + std::to_string(attach_ok) + "/" + std::to_string(attach_total)
                        + " 回放行=" + std::to_string(replay.lines) + " 应用=" + std::to_string(replay.applied)
-                       + " 无需变更=" + std::to_string(replay.unchanged) + " 设备=" + disable_reply;
+                       + " 无需变更=" + std::to_string(replay.unchanged) + " 设备=" + disable_reply
+                       + (attach_note.empty() ? "" : "；装回：" + attach_note);
       }
     }
 
@@ -1327,6 +2058,10 @@ namespace sml::vdd_extend {  // 内部回滚：调用方必须已持 g_mutex（�
       }
       auto o { ok("restore", headless ? "设备态已恢复；当前无交互会话，显示回放未完成" : "已恢复") };
       o.detail = success_detail;
+      // 0.3-42 T02.5：只有真跑完拓扑复核的恢复才清人工标记；dryrun 一律不碰（假绿灯）。
+      if (!g_dryrun.load()) {
+        clear_needs_manual("restore 复核全过");
+      }
       return o;
     }
 
@@ -1345,7 +2080,13 @@ namespace sml::vdd_extend {  // 内部回滚：调用方必须已持 g_mutex（�
         why_fail += "应用显示更改失败（rc=" + std::to_string(commit_rc) + "，" + disp_change_text(commit_rc) + "）；";
       }
       if (!count_ok) {
-        why_fail += "屏数=" + std::to_string(now.size()) + " 与快照 " + std::to_string(entries.size()) + " 不一致；";
+        why_fail += "屏数=" + std::to_string(now_on) + " 与快照 " + std::to_string(want_on) + " 不一致；";
+      }
+      if (!attach_ok_all) {
+        why_fail += "装回屏 " + std::to_string(attach_ok) + "/" + std::to_string(attach_total) + "（" + attach_note + "）；";
+      }
+      if (!attached_ok) {
+        why_fail += "attached 逐块对不上：" + attached_mismatch;
       }
       if (!primary_ok) {
         why_fail += "主屏不是快照里的那块；";
@@ -1360,6 +2101,10 @@ namespace sml::vdd_extend {  // 内部回滚：调用方必须已持 g_mutex（�
     if (!disabled) {
       const auto instance { recorded_instance_id() };
       set_block("虚拟屏未能恢复，请跑修复（会话结束未收回设备：" + (instance.empty() ? "记录缺失" : instance) + "）");
+    }
+    // 0.3-42 T02.4：失败即停手，不承诺自动补救；但必须留下看得见的标记，让客户端横幅和人工都看得见。
+    if (!g_dryrun.load()) {
+      mark_needs_manual("restore 失败（why=" + why + "）：" + why_fail);
     }
     auto o { fail("restore", "恢复失败：" + why_fail) };
     o.detail = disable_reply;
@@ -1421,6 +2166,30 @@ namespace sml::vdd_extend {  // 内部回滚：调用方必须已持 g_mutex（�
         g_snapshot_text = probe.text;
       }
     }
+
+    /* 0.3-42 T02.4：自检只做守卫，不做装回。
+       快照里有 attached=0 的屏 → 说明上次是「真关了物理屏」没收尾，这种现场自动装回风险更大
+       （模式/EDID 可能已经变了），所以只置人工标记 + 把设备态收回去，屏幕等人确认。
+       这一条也是「不许把下次开机自检会处理当兜底」那款约束的落地。 */
+    int attached_off { 0 };
+    for (const auto &e : parse_snapshot(probe.text)) {
+      if (!e.attached) {
+        ++attached_off;
+      }
+    }
+    if (attached_off > 0) {
+      BOOST_LOG(error) << "[VDD] startup: 检测到上次独占未收尾（attached_off="sv << attached_off
+                       << "），不自动装回，等人工"sv;
+      mark_needs_manual("startup: 上次会话未收尾，有 " + std::to_string(attached_off) + " 块屏没装回");
+      const auto device_only { pipe_call("restore") };
+      BOOST_LOG(warning) << "[VDD] startup: 只收设备态（"sv << device_only
+                         << "），屏幕装回按本卡约定排进 0.3-43，不做自动补救"sv;
+      if (device_only.rfind("OK|", 0) == 0) {
+        clear_block();
+      }
+      return false;
+    }
+
     const auto r { restore("startup:dirty") };
     if (!r.ok) {
       BOOST_LOG(error) << "[VDD] 启动自检：恢复失败："sv << r.error;

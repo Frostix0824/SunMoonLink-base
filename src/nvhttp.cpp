@@ -1475,8 +1475,58 @@ namespace nvhttp {
       const int width { input.value("width", 0) };
       const int height { input.value("height", 0) };
       const int hz { input.value("hz", 0) };
-      BOOST_LOG(info) << "SmlVdd: prepare request "sv << width << 'x' << height << '@' << hz;
-      const auto answer = sml::vdd_extend::prepare_extend(width, height, hz);
+      // 0.3-42 T03：mode 透传（缺省 extend，兼容 0.3-41 的老客户端）。
+      // physlock / exclusive 一律先过资格闸门再报 unsupported；dryrun 受 vdd_dev_mode 约束。
+      const std::string mode { input.value("mode", std::string { "extend" }) };
+      BOOST_LOG(info) << "SmlVdd: prepare request mode="sv << mode << ' ' << width << 'x' << height << '@' << hz;
+      const auto answer = sml::vdd_extend::prepare(mode, width, height, hz);
+      resp->write(answer.ok ? web::StatusCode::ok : web::StatusCode::conflict, answer.to_json(), json_headers);
+    };
+    // 0.3-42 T04.1：客户端串流首帧到达后的确认。看门狗靠它 disarm，助手靠它续硬上限。
+    https_server.resource["^/sml/vdd/confirm$"]["POST"] =
+      [&is_client_paired](resp_https_t resp, req_https_t req) {
+      const web::CaseInsensitiveMultimap json_headers {
+        { "Content-Type", "application/json" },
+        { "Cache-Control", "no-store" },
+      };
+      if (!is_client_paired(get_client_cert_uuid_from_request(req))) {
+        resp->write(web::StatusCode::unauthorized, "{\"error\":\"pairing_required\"}", json_headers);
+        return;
+      }
+      const auto body_text = req->content.string();
+      nlohmann::json input;
+      try {
+        input = nlohmann::json::parse(body_text.empty() ? "{}" : body_text);
+      }
+      catch (const std::exception &) {
+        input = nlohmann::json::object();
+      }
+      const int session { input.value("session", 0) };
+      const std::string first_frame_at { input.value("firstFrameAt", std::string {}) };
+      const auto answer = sml::vdd_extend::confirm(session, first_frame_at);
+      resp->write(answer.ok ? web::StatusCode::ok : web::StatusCode::conflict, answer.to_json(), json_headers);
+    };
+    // 0.3-42 T02.5：人工清 vdd_needs_manual 标记（本地 token 或 vdd_dev_mode=1 才允许）
+    https_server.resource["^/sml/vdd/clear-manual$"]["POST"] =
+      [&is_client_paired](resp_https_t resp, req_https_t req) {
+      const web::CaseInsensitiveMultimap json_headers {
+        { "Content-Type", "application/json" },
+        { "Cache-Control", "no-store" },
+      };
+      if (!is_client_paired(get_client_cert_uuid_from_request(req))) {
+        resp->write(web::StatusCode::unauthorized, "{\"error\":\"pairing_required\"}", json_headers);
+        return;
+      }
+      const auto body_text = req->content.string();
+      nlohmann::json input;
+      try {
+        input = nlohmann::json::parse(body_text.empty() ? "{}" : body_text);
+      }
+      catch (const std::exception &) {
+        input = nlohmann::json::object();
+      }
+      const std::string reason { input.value("reason", std::string {}) };
+      const auto answer = sml::vdd_extend::clear_manual(reason);
       resp->write(answer.ok ? web::StatusCode::ok : web::StatusCode::conflict, answer.to_json(), json_headers);
     };
     https_server.resource["^/sml/vdd/restore$"]["POST"] =

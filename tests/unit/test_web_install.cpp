@@ -133,13 +133,13 @@ TEST_F(WebInstall, ATrailingSeparatorNamesTheSameFolder) {
   EXPECT_EQ(previous_dir_of(root / "web"), previous_dir_of(root / "web" / ""));
 }
 
-TEST_F(WebInstall, TheNoticeSaysInBothLanguagesWhatIsWrongAndWhatToDo) {
-  const auto notice = notice_html();
-  EXPECT_NE(notice.find("安装不完整"), std::string::npos);
-  EXPECT_NE(notice.find("修复"), std::string::npos);
-  EXPECT_NE(notice.find("installation is incomplete"), std::string::npos);
-  EXPECT_NE(notice.find("Repair"), std::string::npos);
-  const auto page = incomplete_page();
-  EXPECT_NE(page.find(notice), std::string::npos);
-  EXPECT_EQ(page.find("<script"), std::string::npos);
+TEST_F(WebInstall, TheAPINoticeSaysThereIsNoWebUiAndWhereThePanelIs) {
+  // 0.3-11: v0.3 ships no web UI; the notice must say so and point at the App, not at the installer.
+  const auto notice = api_only_notice();
+  EXPECT_NE(notice.find("API"), std::string::npos);
+  EXPECT_NE(notice.find("App"), std::string::npos);
+  EXPECT_NE(notice.find("127.0.0.1:47990"), std::string::npos);
+  EXPECT_EQ(notice.find("安装不完整"), std::string::npos);
+  EXPECT_EQ(notice.find("修复"), std::string::npos);
+  EXPECT_EQ(notice.find("<script"), std::string::npos);
 }

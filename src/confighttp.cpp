@@ -7,6 +7,7 @@
 #include "config.h"
 #include "confighttp/local_auth_token.h"
 #include "confighttp/devices_events.h"
+#include "confighttp/panel_bind.h"
 #include "confighttp/routes.h"
 #include "confighttp/types.h"
 #include "globals.h"
@@ -15,7 +16,6 @@
 #include "logging.h"
 #include "network.h"
 #include "sparxie/runtime.h"
-#include "src/confighttp/web_install.h"
 #include <atomic>
 #include <latch>
 #include <optional>
@@ -28,15 +28,6 @@ namespace confighttp {
   start() {
     auto shutdown_event = mail::man->event<bool>(mail::shutdown);
 
-    // An update that was stopped between moving the Web UI folder aside and finishing leaves the
-    // old folder beside the live one; use it when the live one is not complete.
-    if (confighttp::web_install::recover_previous(file_handler::path_from_utf8(WEB_DIR))) {
-      BOOST_LOG(warning) << "The Web UI folder was missing; the one an interrupted update left aside was put back"sv;
-    }
-    else if (!confighttp::web_install::is_complete(file_handler::path_from_utf8(WEB_DIR))) {
-      BOOST_LOG(error) << "The Web UI folder is missing or incomplete: this installation needs a repair (run the installer again)"sv;
-    }
-
     if (!local_auth_token::initialize()) {
       BOOST_LOG(error) << "Local Web UI credential initialization failed; local API requests will require another credential";
     }
@@ -45,14 +36,15 @@ namespace confighttp {
     }
 
     auto port_https = net::map_port(PORT_HTTPS);
-    auto address_family = net::af_from_enum_string(config::sunshine.address_family);
 
     https_server_t server { config::nvhttp.cert, config::nvhttp.pkey };
     register_routes(server);
     ::sparxie::note_host_started();
     server.config.reuse_address = true;
-    server.config.address = net::get_bind_address(address_family);
+    // 0.3-11: the management listener is loopback-only in a shipped build; see panel_bind.h.
+    server.config.address = panel_bind::address();
     server.config.port = port_https;
+
     // A health check asks for several groups at once, and each handler blocks until
     // that group's probe budget. Two threads let one encoder probe stall every other
     // page. Eight keeps a slow probe from taking the whole UI without a large pool.
@@ -61,31 +53,6 @@ namespace confighttp {
     // individual handlers parse it. This still leaves headroom for the 10 MiB
     // base64 cover-upload endpoint.
     server.config.max_request_streambuf_size = 16 * 1024 * 1024;
-
-    // A concrete bind address intentionally limits remote Sunshine traffic to
-    // one interface. Keep an IPv4 loopback-only Web UI listener so the local
-    // GUI/tray and Control Panel entry points remain available. The Panel
-    // intentionally uses 127.0.0.1, including when the configured address is
-    // IPv6.
-    std::optional<https_server_t> loopback_server;
-    if (!config::sunshine.bind_address.empty()) {
-      boost::system::error_code bind_error;
-      const auto configured_address = boost::asio::ip::make_address(config::sunshine.bind_address, bind_error);
-      if (!bind_error && (configured_address.is_v6() || !configured_address.is_unspecified())) {
-        const bool already_uses_panel_loopback = configured_address.is_v4() &&
-                                                 configured_address.to_v4() == boost::asio::ip::address_v4::loopback();
-        if (!already_uses_panel_loopback) {
-          loopback_server.emplace(config::nvhttp.cert, config::nvhttp.pkey);
-          loopback_server->default_resource = server.default_resource;
-          loopback_server->resource = server.resource;
-          loopback_server->config.reuse_address = true;
-          loopback_server->config.address = "127.0.0.1";
-          loopback_server->config.port = port_https;
-          loopback_server->config.thread_pool_size = server.config.thread_pool_size;
-          loopback_server->config.max_request_streambuf_size = server.config.max_request_streambuf_size;
-        }
-      }
-    }
 
     auto accept_and_run = [&](https_server_t *server,
                             const char *listener_name,
@@ -153,29 +120,12 @@ namespace confighttp {
     std::thread tcp {
       accept_and_run,
       &server,
-      "configured",
+      "management",
       listener_host(server.config.address),
       true,
       nullptr,
       nullptr
     };
-    std::thread loopback_tcp;
-    std::shared_ptr<std::latch> loopback_startup_latch;
-    std::shared_ptr<std::atomic_bool> loopback_startup_signaled;
-    if (loopback_server) {
-      loopback_startup_latch = std::make_shared<std::latch>(1);
-      loopback_startup_signaled = std::make_shared<std::atomic_bool>(false);
-      loopback_tcp = std::thread {
-        accept_and_run,
-        &*loopback_server,
-        "loopback",
-        listener_host(loopback_server->config.address),
-        false,
-        loopback_startup_latch,
-        loopback_startup_signaled
-      };
-      loopback_startup_latch->wait();
-    }
 
     // Wait for any event
     shutdown_event->view();
@@ -186,13 +136,7 @@ namespace confighttp {
     image_enhancement::api::shutdown();
     ::sparxie::stop_art_refresh();
     server.stop();
-    if (loopback_server) {
-      loopback_server->stop();
-    }
 
     tcp.join();
-    if (loopback_tcp.joinable()) {
-      loopback_tcp.join();
-    }
   }
 }  // namespace confighttp

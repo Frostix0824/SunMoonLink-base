@@ -92,12 +92,12 @@ namespace confighttp::assets {
 
       std::error_code page_error;
       if (!fs::is_regular_file(file_handler::path_from_utf8(std::string(WEB_DIR) + pageName), page_error)) {
-        // An empty 200 left the Control Panel's embedded pages blank; name the problem instead.
-        BOOST_LOG(error) << "Web UI page is missing from the installation: "sv << pageName;
-        web::CaseInsensitiveMultimap missing_headers;
-        missing_headers.emplace("Content-Type", "text/html; charset=utf-8");
-        missing_headers.emplace("Cache-Control", "no-store");
-        response->write(web::StatusCode::service_unavailable, web_install::incomplete_page(), missing_headers);
+        // 0.3-11: this package ships no Web UI at all, so a missing page is normal, not a broken
+        // install. Answer with the one-line API notice; never point the user at the installer.
+        web::CaseInsensitiveMultimap notice_headers;
+        notice_headers.emplace("Content-Type", "text/plain; charset=utf-8");
+        notice_headers.emplace("Cache-Control", "no-store");
+        response->write(web::StatusCode::ok, web_install::api_only_notice(), notice_headers);
         return;
       }
       std::string content = file_handler::read_file((std::string(WEB_DIR) + pageName).c_str());
@@ -114,6 +114,15 @@ namespace confighttp::assets {
 
     void
     getIndexPage(resp_https_t response, req_https_t request) {
+      // 0.3-11: with no Web UI folder there is no sign-in page to redirect to, so the root URL
+      // answers for itself instead of bouncing the user to a page that cannot exist.
+      if (!web_install::is_complete(file_handler::path_from_utf8(WEB_DIR))) {
+        web::CaseInsensitiveMultimap headers;
+        headers.emplace("Content-Type", "text/plain; charset=utf-8");
+        headers.emplace("Cache-Control", "no-store");
+        response->write(web::StatusCode::ok, web_install::api_only_notice(), headers);
+        return;
+      }
       getHtmlPage(response, request, "index.html");
     }
 

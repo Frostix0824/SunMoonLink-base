@@ -1,13 +1,10 @@
 /**
  * @file src/confighttp/web_install.h
- * @brief Is the Web UI folder of this install there, and what to say when it is not.
+ * @brief Is there a Web UI folder in this install, and what a route without one answers (0.3-11).
  *
- * An update that failed halfway used to leave the install without `assets\web`: the host then
- * answered with its built-in English sign-in page and every page inside the Control Panel stayed
- * empty, which looks like a foreign site rather than a broken install. The installer now moves the
- * old folder aside and puts it back when it does not finish (`assets\web.previous`); this header is
- * the host's side: restore that folder at start when the live one is gone, and say plainly, in
- * Chinese and English, that the install is incomplete and how to repair it.
+ * v0.3 ships no Web UI: the management listener answers the API only, and the panel lives in the
+ * App. A route that used to be a page therefore says so in one short line instead of sending the
+ * user to the installer — there is nothing to repair, the package is complete as shipped.
  */
 #pragma once
 
@@ -17,9 +14,6 @@
 
 namespace confighttp::web_install {
   namespace fs = std::filesystem;
-
-  /** The file the installer writes after the last Web UI file: its presence says the installer got to its end. */
-  inline constexpr std::string_view complete_marker = ".install-complete";
 
   /** True when `dir` holds the pages the host serves first and at least one script they load. */
   inline bool
@@ -45,7 +39,7 @@ namespace confighttp::web_install {
     return has_pages(web_dir);
   }
 
-  /** The folder the installer leaves beside the Web UI folder while an update runs. */
+  /** The folder the installer used to leave beside the Web UI folder while an update runs. */
   inline fs::path
   previous_dir_of(const fs::path &web_dir) {
     auto previous = web_dir;
@@ -55,12 +49,9 @@ namespace confighttp::web_install {
   }
 
   /**
-   * Put the folder an interrupted update left aside back when the live folder has nothing to show.
-   * The old folder exists only while an update runs or after one was stopped. The host acts only when
-   * the live folder has no pages at all: while the installer copies, pages arrive first and a new
-   * host started by the installer must not take the folder away from it. A copy that stopped after
-   * its first files is put right by the next run of the installer, which tells it by the marker it
-   * writes after the last file. Returns true when the old folder was put back.
+   * Put the folder an update left aside back when the live folder has nothing to show. v0.3 ships
+   * no Web UI, so the host no longer calls this; it stays for installs that were upgraded in place
+   * and for anyone who drops a folder in beside the live one.
    */
   inline bool
   recover_previous(const fs::path &web_dir) {
@@ -76,39 +67,12 @@ namespace confighttp::web_install {
     return !error && has_pages(web_dir);
   }
 
-  /** The words shown where the pages should be. Static text: nothing of the machine is in it. */
-  inline std::string
-  notice_html() {
-    return std::string {
-      "<div class=\"notice\" role=\"alert\">"
-      "<strong>Sunshine 安装不完整</strong>"
-      "<p>网页界面的文件缺失（assets\\web），所以这里只能显示登录页。请打开 Sunshine 控制面板，点「修复」；"
-      "或重新运行 Sunshine 安装程序，设置和已配对的设备会保留。</p>"
-      "<p lang=\"en\">The installation is incomplete: the web interface files are missing. "
-      "Repair it from the Sunshine Control Panel, or run the Sunshine installer again; settings and paired devices stay.</p>"
-      "</div>"
-    };
-  }
-
-  /** The notice's own style, for pages that have none. */
+  /** The words shown at a route that used to be a page. Static text: nothing of the machine is in it. */
   inline std::string_view
-  notice_style() {
-    return ".notice{background:#fff4e5;border:1px solid #e0a040;border-radius:9px;padding:10px 12px;margin:0 0 16px;font-size:14px;line-height:1.5}"
-           ".notice p{margin:6px 0 0}";
-  }
-
-  /** A whole page for a route whose file is missing. */
-  inline std::string
-  incomplete_page() {
-    std::string page = "<!DOCTYPE html><html lang=\"zh\"><head><meta charset=\"utf-8\">"
-                       "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
-                       "<title>Sunshine 安装不完整 / Installation incomplete</title><style>"
-                       "body{font-family:system-ui,sans-serif;margin:0;min-height:100vh;display:grid;place-items:center;background:#f4f6f8;color:#1d1d1f}"
-                       "main{width:min(92vw,520px)}";
-    page += notice_style();
-    page += "</style></head><body><main>";
-    page += notice_html();
-    page += "</main></body></html>";
-    return page;
+  api_only_notice() {
+    return "SunMoonLink 主机管理面只提供 API（v0.3 不带网页界面）。\n"
+           "面板与设置都在桌面 App 里；本机地址是 https://127.0.0.1:47990 ，"
+           "调用需要 config\\local-auth.token（请求头 X-Sunshine-Local-Token）。\n"
+           "This host exposes the management API only; the panel lives in the desktop App.\n";
   }
 }  // namespace confighttp::web_install

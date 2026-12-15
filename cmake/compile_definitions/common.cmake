@@ -59,6 +59,15 @@ list(APPEND SUNSHINE_DEFINITIONS SUNSHINE_ASSETS_DIR="${SUNSHINE_ASSETS_DIR_DEF}
 list(APPEND SUNSHINE_DEFINITIONS SUNSHINE_TRAY=${SUNSHINE_TRAY})
 list(APPEND SUNSHINE_DEFINITIONS SUNSHINE_GUI_TRAY=${SUNSHINE_GUI_TRAY})
 
+# 0.3-11: a development build may open the management listener beyond loopback (SML_DEV=1 +
+# sml_web_bind). Shipped packages are built without this option, so the switch is not compiled in
+# at all — no environment variable or config key can turn it on in a release build.
+option(SML_DEV_BUILD "Allow the development-only management listener override (sml_web_bind)" OFF)
+if(SML_DEV_BUILD)
+    list(APPEND SUNSHINE_DEFINITIONS SML_DEV_BUILD)
+    message(STATUS "SML_DEV_BUILD: management listener override compiled in (development only)")
+endif()
+
 # Publisher metadata - escape spaces for proper compilation
 string(REPLACE " " "_" SUNSHINE_PUBLISHER_NAME_SAFE "${SUNSHINE_PUBLISHER_NAME}")
 list(APPEND SUNSHINE_DEFINITIONS SUNSHINE_PUBLISHER_NAME="${SUNSHINE_PUBLISHER_NAME_SAFE}")

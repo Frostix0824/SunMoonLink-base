@@ -317,6 +317,11 @@ namespace config {
     int session_remember_idle_minutes;
     int session_remember_days;
     std::vector<prep_cmd_t> prep_cmds;
+
+    // 0.3-11: management-listener override (47990). Only a development build ever resolves this
+    // value; a shipped build drops the key and just remembers that it was written.
+    std::string sml_web_bind;
+    bool sml_web_bind_ignored { false };
   };
 
   extern video_t video;

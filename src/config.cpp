@@ -1734,6 +1734,20 @@ namespace config {
     string_restricted_f(vars, "address_family", sunshine.address_family, { "ipv4"sv, "both"sv });
     string_f(vars, "bind_address", sunshine.bind_address);
 
+#ifdef SML_DEV_BUILD
+    // 0.3-11: only a development build resolves this key. A shipped build never gets here, so a
+    // value smuggled into sunshine.conf has no code path to the listener (confighttp::panel_bind
+    // merely reports that the key was written and ignored).
+    string_f(vars, "sml_web_bind", sunshine.sml_web_bind);
+#else
+    // 0.3-11: a shipped build drops the key outright. The value is not stored anywhere; only the
+    // fact that someone wrote it is remembered, so the listener can say it has no effect.
+    if (const auto ignored = vars.find(std::string { "sml_web_bind" }); ignored != vars.end()) {
+      vars.erase(ignored);
+      sunshine.sml_web_bind_ignored = true;
+    }
+#endif
+
     const auto session_binding_key = std::string { config_session_binding::key };
     if (const auto binding = vars.find(session_binding_key); binding != vars.end()) {
       sunshine.session_binding = config_session_binding::parse_or_default(binding->second);

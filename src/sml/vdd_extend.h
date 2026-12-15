@@ -59,4 +59,18 @@ namespace sml::vdd_extend {
    */
   bool
   startup_recover();
+
+  /**
+   * @brief 开机自检/恢复没能把设备收回禁用态时留下的硬门。
+   *
+   * 半开现场（设备还启用着、桌面多出一块不该有的屏）下绝不能开始采集：那样编出来的
+   * 是错的桌面。返回非空字符串就是拒绝理由，可以直接给客户端/UI 显示；
+   * 返回空字符串表示允许开会话。prepare 成功会清掉这道门。
+   */
+  std::string
+  session_block_reason();
+
+  /// 设备是否已被确认为禁用态（problem=22）。UI 的「虚拟屏不可用」判断也用它。
+  bool
+  device_disabled_now();
 }  // namespace sml::vdd_extend

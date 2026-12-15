@@ -640,6 +640,19 @@ namespace nvhttp {
       return;
     }
 
+    // 虚拟屏残留（设备没收回禁用态）时绝不开始采集：否则编出去的是多一块屏的错误桌面。
+    // 客户端拿到 503 + 这句话直接显示，UI 侧按「虚拟屏未能恢复，请跑修复」处理。
+    {
+      const auto vdd_block { sml::vdd_extend::session_block_reason() };
+      if (!vdd_block.empty()) {
+        BOOST_LOG(error) << "[VDD] 拒绝开始会话（采集未启动）："sv << vdd_block;
+        tree.put("root.resume", 0);
+        tree.put("root.<xmlattr>.status_code", 503);
+        tree.put("root.<xmlattr>.status_message", vdd_block);
+        return;
+      }
+    }
+
     auto args = request->parse_query_string();
     if (
       args.find("rikey"s) == std::end(args) ||

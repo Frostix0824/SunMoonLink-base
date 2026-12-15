@@ -209,6 +209,40 @@ namespace confighttp::clients {
           throw std::invalid_argument("name and cert are required");
         }
 
+        // 0.3-45 B1: importing a client certificate into the trust store now
+        // requires the same pairing password as POST /sml/pair. Same PBKDF2
+        // verifier, same per-peer limiter bucket, same 401/429 semantics. The
+        // gate runs before any certificate parsing or trust-store write, so a
+        // missing/wrong password writes nothing.
+        if (!input.contains("password") || !input["password"].is_string() ||
+            input["password"].get<std::string>().empty()) {
+          write_json_error(std::move(response), web::StatusCode::unauthorized, "password required");
+          return;
+        }
+        {
+          const auto password = input["password"].get<std::string>();
+          const auto peer_key = net::addr_to_normalized_string(peer);
+          const auto gate = nvhttp::pairing::check_pairing_password(password, peer_key);
+          if (gate.result == nvhttp::pairing::pair_password_result_e::locked) {
+            nlohmann::json locked;
+            locked["error"] = "locked";
+            locked["retry_after"] = gate.retry_after;
+            web::CaseInsensitiveMultimap headers;
+            headers.emplace("Content-Type", "application/json");
+            response->write(web::StatusCode::too_many_requests, locked.dump(), headers);
+            return;
+          }
+          if (gate.result == nvhttp::pairing::pair_password_result_e::no_secret) {
+            write_json_error(std::move(response), web::StatusCode::unauthorized, "no_secret");
+            return;
+          }
+          if (gate.result != nvhttp::pairing::pair_password_result_e::ok) {
+            write_json_error(std::move(response), web::StatusCode::unauthorized, "bad_password");
+            return;
+          }
+          nvhttp::pairing::clear_pairing_password_failures(peer_key);
+        }
+
         std::string name { "SunMoonLink" };
         if (const auto name_it = input.find("name"); name_it != input.end()) {
           if (!name_it->is_string()) {
@@ -257,9 +291,10 @@ namespace confighttp::clients {
      *        this machine's device name here.
      *
      * Same gate as the certificate import: this machine only (loopback peer,
-     * no forwarding headers) plus the local token. The plaintext password never
-     * comes through this route — only its SHA-256, which is what the core keeps
-     * in its own state file.
+     * no forwarding headers) plus the local token. 0.3-45: the body carries a
+     * PBKDF2 verifier (salt/iter/verifier); once a verifier exists the current
+     * password is required to replace it (B2). The plaintext password is never
+     * persisted by the core — only the salt and the derived verifier.
      */
     void
     setPairingSecret(resp_https_t response, req_https_t request) {
@@ -297,14 +332,45 @@ namespace confighttp::clients {
         body << request->content.rdbuf();
         const auto input = nlohmann::json::parse(body.str());
         if (!input.is_object()) {
-          throw std::invalid_argument("sha256 and device_name are required");
+          throw std::invalid_argument("salt, iter, verifier and device_name are required");
         }
 
-        const auto hash_it = input.find("sha256");
-        if (hash_it == input.end() || !hash_it->is_string()) {
-          throw std::invalid_argument("sha256 must be a lowercase 64-character hex string");
+        // 0.3-45 B2: once a verifier exists, replacing the pairing credential
+        // requires the current password. Bootstrap (no verifier yet) is allowed
+        // once so a fresh install or a legacy-hash migration can push the first
+        // PBKDF2 verifier. A failed gate writes nothing and returns 401.
+        const bool has_verifier = nvhttp::pairing::has_pairing_verifier();
+        if (has_verifier) {
+          if (!input.contains("current_password") || !input["current_password"].is_string() ||
+              input["current_password"].get<std::string>().empty()) {
+            write_json_error(std::move(response), web::StatusCode::unauthorized, "current_password required");
+            return;
+          }
+          const auto current_password = input["current_password"].get<std::string>();
+          if (!nvhttp::pairing::verify_pairing_password_now(current_password)) {
+            BOOST_LOG(warning) << "SetPairingSecret: current password rejected"sv;
+            write_json_error(std::move(response), web::StatusCode::unauthorized, "bad_current_password");
+            return;
+          }
         }
-        const auto hash_hex = hash_it->get<std::string>();
+
+        const auto salt_it = input.find("salt");
+        if (salt_it == input.end() || !salt_it->is_string()) {
+          throw std::invalid_argument("salt must be a 32-character lowercase hex string");
+        }
+        const auto salt_hex = salt_it->get<std::string>();
+
+        const auto iter_it = input.find("iter");
+        if (iter_it == input.end() || !iter_it->is_number_integer()) {
+          throw std::invalid_argument("iter must be an integer >= 100000");
+        }
+        const int iter = iter_it->get<int>();
+
+        const auto verifier_it = input.find("verifier");
+        if (verifier_it == input.end() || !verifier_it->is_string()) {
+          throw std::invalid_argument("verifier must be a 64-character lowercase hex string");
+        }
+        const auto verifier_hex = verifier_it->get<std::string>();
 
         std::string device_name { "SunMoonLink" };
         if (const auto name_it = input.find("device_name"); name_it != input.end()) {
@@ -317,11 +383,11 @@ namespace confighttp::clients {
           }
         }
 
-        if (!nvhttp::pairing::set_sml_pairing_secret(hash_hex, device_name)) {
-          throw std::invalid_argument("sha256 must be a lowercase 64-character hex string");
+        if (!nvhttp::pairing::set_sml_pairing_verifier(salt_hex, iter, verifier_hex, device_name)) {
+          throw std::invalid_argument("invalid PBKDF2 verifier material");
         }
 
-        BOOST_LOG(info) << "SetPairingSecret: pairing password updated, device name ["sv << device_name << ']';
+        BOOST_LOG(info) << "SetPairingSecret: pairing verifier updated, device name ["sv << device_name << ']';
         output["status"] = true;
       }
       catch (const std::exception &e) {

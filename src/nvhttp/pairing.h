@@ -56,12 +56,42 @@ namespace nvhttp::pairing {
   pair_http(resp_http_t response, req_http_t request);
 
   /**
-   * @brief 0.2-09b: stores the pairing-password digest (lowercase SHA-256 hex)
-   *        and this machine's device name in the core state file.
-   * @return false when the digest is malformed or the state cannot be saved.
+   * @brief 0.3-45: PBKDF2 verifier state shared by POST /sml/pair and
+   *        POST /api/clients/import. Both paths verify against the same
+   *        salt/iter/verifier and share the same per-peer failure bucket
+   *        (five wrong passwords -> 60 s lock).
+   */
+  enum class pair_password_result_e { ok, bad_password, locked, no_secret };
+
+  struct pair_password_check_t {
+    pair_password_result_e result { pair_password_result_e::bad_password };
+    int retry_after { 0 };
+  };
+
+  /// Verify a password and record a failure on the shared limiter bucket.
+  pair_password_check_t
+  check_pairing_password(const std::string &password, const std::string &peer_key);
+
+  /// Clear the failure bucket for a peer after a successful pair/import.
+  void
+  clear_pairing_password_failures(const std::string &peer_key);
+
+  /// True once a PBKDF2 verifier has been stored (B2 change gate).
+  bool
+  has_pairing_verifier();
+
+  /// Pure constant-time verification without failure counting (B2 gate).
+  bool
+  verify_pairing_password_now(const std::string &password);
+
+  /**
+   * @brief 0.3-45: stores the PBKDF2 verifier (salt/iter/verifier hex) and
+   *        this machine's device name in the core state file, clearing any
+   *        legacy unsalted hash.
+   * @return false when the material is malformed or the state cannot be saved.
    */
   bool
-  set_sml_pairing_secret(const std::string &hash_hex, const std::string &device_name);
+  set_sml_pairing_verifier(const std::string &salt_hex, int iter, const std::string &verifier_hex, const std::string &device_name);
 
   /**
    * @brief 0.2-09b: certificate exchange route served without a paired

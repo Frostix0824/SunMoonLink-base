@@ -31,6 +31,8 @@
 #include <boost/property_tree/ptree.hpp>
 #include <boost/property_tree/xml_parser.hpp>
 #include <nlohmann/json.hpp>
+#include <openssl/evp.h>
+#include <openssl/crypto.h>
 
 #include "src/config.h"
 #include "src/confighttp/devices_events.h"
@@ -101,14 +103,79 @@ namespace nvhttp {
       std::string pkey;
     } conf_intern;
 
-    // 0.2-09b: certificate-exchange state. Only the SHA-256 of the pairing
-    // password is kept — never the password itself — and it lives in the core's
-    // own state file, not in sunshine.conf and not in any log line.
+    // 0.2-09b: certificate-exchange state. The pairing password itself is never
+    // stored. 0.3-45: the verifier is PBKDF2-HMAC-SHA256(salt, iter) — a random
+    // per-install salt and a high iteration count. hash_hex is the legacy
+    // unsalted SHA-256 kept only as a migration bridge for an old state file;
+    // it is cleared as soon as the panel pushes a PBKDF2 verifier.
     struct sml_pairing_t {
-      std::string hash_hex;     ///< empty: no password configured yet, refuse to pair
-      std::string device_name;  ///< this machine's name, reported to the peer
+      std::string hash_hex;      ///< legacy unsalted SHA-256, migration window only
+      std::string salt_hex;      ///< 16 random bytes, lowercase hex (32 chars)
+      int iter { 0 };            ///< PBKDF2 iterations, >= sml_pairing_pbkdf2_iter
+      std::string verifier_hex;  ///< PBKDF2-HMAC-SHA256 output, 32 bytes hex (64 chars)
+      std::string device_name;   ///< this machine's name, reported to the peer
     } sml_pairing;
     std::mutex sml_pairing_mutex;
+
+    constexpr int sml_pairing_pbkdf2_iter { 100000 };
+    constexpr std::size_t sml_pairing_salt_bytes { 16 };
+    constexpr std::size_t sml_pairing_verifier_bytes { 32 };
+    constexpr int sml_pairing_pbkdf2_max_iter { 10000000 };
+
+    // Accepts both std::vector<uint8_t> (PBKDF2 output) and std::array<uint8_t,32>
+    // (crypto::hash / sha256_t).
+    template <class Container>
+    std::string
+    sml_to_hex(const Container &bytes) {
+      static constexpr char digits[] = "0123456789abcdef";
+      std::string out;
+      out.reserve(bytes.size() * 2);
+      for (const auto b : bytes) {
+        out.push_back(digits[static_cast<unsigned char>(b) >> 4]);
+        out.push_back(digits[static_cast<unsigned char>(b) & 0x0F]);
+      }
+      return out;
+    }
+
+    bool
+    sml_from_hex(const std::string &hex, std::vector<std::uint8_t> &out) {
+      if (hex.size() % 2 != 0) return false;
+      out.clear();
+      out.reserve(hex.size() / 2);
+      for (std::size_t i = 0; i < hex.size(); i += 2) {
+        auto nibble = [](char c) -> int {
+          if (c >= '0' && c <= '9') return c - '0';
+          if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+          if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+          return -1;
+        };
+        const int hi = nibble(hex[i]);
+        const int lo = nibble(hex[i + 1]);
+        if (hi < 0 || lo < 0) return false;
+        out.push_back(static_cast<std::uint8_t>((hi << 4) | lo));
+      }
+      return true;
+    }
+
+    // PBKDF2-HMAC-SHA256 derivation. Returns an empty vector on failure.
+    std::vector<std::uint8_t>
+    sml_pbkdf2(const std::string &password, const std::vector<std::uint8_t> &salt, int iter, std::size_t out_len) {
+      std::vector<std::uint8_t> out(out_len);
+      if (PKCS5_PBKDF2_HMAC(password.data(), static_cast<int>(password.size()),
+                            salt.data(), static_cast<int>(salt.size()),
+                            iter, EVP_sha256(),
+                            static_cast<int>(out_len), out.data()) != 1) {
+        return {};
+      }
+      return out;
+    }
+
+    // Constant-time compare of two fixed-length byte strings.
+    bool
+    sml_constant_time_equal(const std::vector<std::uint8_t> &a, const std::vector<std::uint8_t> &b) {
+      if (a.size() != b.size()) return false;
+      return CRYPTO_memcmp(a.data(), b.data(), a.size()) == 0;
+    }
 
     // Five consecutive wrong passwords from one address lock that address for
     // 60 s. The lock is kept here, in the service, so it cannot be bypassed by
@@ -267,7 +334,15 @@ namespace nvhttp {
       root.put("root.uniqueid", http::unique_id);
       {
         std::lock_guard lock { sml_pairing_mutex };
-        if (!sml_pairing.hash_hex.empty()) {
+        // 0.3-45: PBKDF2 verifier is the canonical credential. The legacy
+        // unsalted hash is only persisted while the migration bridge is still
+        // present; set_sml_pairing_verifier() clears it on the first push.
+        if (!sml_pairing.verifier_hex.empty()) {
+          root.put("root.sml_pairing_salt", sml_pairing.salt_hex);
+          root.put("root.sml_pairing_iter", sml_pairing.iter);
+          root.put("root.sml_pairing_verifier", sml_pairing.verifier_hex);
+        }
+        else if (!sml_pairing.hash_hex.empty()) {
           root.put("root.sml_pairing_hash", sml_pairing.hash_hex);
         }
         if (!sml_pairing.device_name.empty()) {
@@ -775,7 +850,16 @@ namespace nvhttp {
       {
         std::lock_guard lock { sml_pairing_mutex };
         sml_pairing.hash_hex = tree.get<std::string>("root.sml_pairing_hash", "");
+        sml_pairing.salt_hex = tree.get<std::string>("root.sml_pairing_salt", "");
+        sml_pairing.iter = tree.get<int>("root.sml_pairing_iter", 0);
+        sml_pairing.verifier_hex = tree.get<std::string>("root.sml_pairing_verifier", "");
         sml_pairing.device_name = tree.get<std::string>("root.sml_device_name", "");
+        if (sml_pairing.verifier_hex.empty() && !sml_pairing.hash_hex.empty()) {
+          // Old state file with only the unsalted SHA-256. It stays usable for
+          // the transition window; the panel pushes a PBKDF2 verifier on its
+          // first launch after upgrade, which clears the legacy hash.
+          BOOST_LOG(info) << "SMLPair: legacy pairing hash loaded, awaiting PBKDF2 migration";
+        }
       }
       {
         std::lock_guard lock { sml_peers_mutex };
@@ -886,30 +970,154 @@ namespace nvhttp {
     }
 
     /**
-     * @brief 0.2-09b: stores the pairing-password digest pushed by the local
-     *        panel. Only a lowercase 64-character SHA-256 hex string is
-     *        accepted; the plaintext password never reaches the service.
-     * @return false when the digest is malformed or the state cannot be saved.
+     * @brief 0.3-45: stores the PBKDF2 verifier pushed by the local panel.
+     *
+     * The panel derives verifier = PBKDF2-HMAC-SHA256(password, salt, iter,
+     * 32) and sends only salt/iter/verifier — never the plaintext password.
+     * A valid verifier replaces any legacy unsalted hash, which is deleted
+     * from memory and from the state file on the next save.
+     * @return false when the material is malformed or the state cannot be saved.
      */
     bool
-    set_sml_pairing_secret(const std::string &hash_hex, const std::string &device_name) {
-      if (hash_hex.size() != 64) {
+    set_sml_pairing_verifier(const std::string &salt_hex, int iter, const std::string &verifier_hex, const std::string &device_name) {
+      std::vector<std::uint8_t> salt, verifier;
+      if (salt_hex.size() != sml_pairing_salt_bytes * 2 ||
+          !sml_from_hex(salt_hex, salt) || salt.size() != sml_pairing_salt_bytes) {
         return false;
       }
-      for (const auto value : hash_hex) {
-        if (!((value >= '0' && value <= '9') || (value >= 'a' && value <= 'f'))) {
-          return false;
-        }
+      if (iter < sml_pairing_pbkdf2_iter || iter > sml_pairing_pbkdf2_max_iter) {
+        return false;
+      }
+      if (verifier_hex.size() != sml_pairing_verifier_bytes * 2 ||
+          !sml_from_hex(verifier_hex, verifier) || verifier.size() != sml_pairing_verifier_bytes) {
+        return false;
       }
       {
         std::lock_guard lock { sml_pairing_mutex };
-        sml_pairing.hash_hex = hash_hex;
+        sml_pairing.salt_hex = salt_hex;
+        sml_pairing.iter = iter;
+        sml_pairing.verifier_hex = verifier_hex;
+        // Migration complete: the legacy unsalted hash must not survive.
+        sml_pairing.hash_hex.clear();
         sml_pairing.device_name = device_name.substr(0, 64);
       }
       if (config::sunshine.flags[config::flag::FRESH_STATE]) {
         return true;
       }
       return save_state();
+    }
+
+    bool
+    has_pairing_verifier() {
+      std::lock_guard lock { sml_pairing_mutex };
+      return !sml_pairing.verifier_hex.empty();
+    }
+
+    // Pure password verification against the stored credential, with no
+    // failure counting. Used by the pairing-secret change gate (B2); the
+    // network pair/import paths use check_pairing_password() which shares the
+    // same limiter bucket.
+    bool
+    verify_pairing_password_now(const std::string &password) {
+      std::string salt_hex, verifier_hex, legacy_hash;
+      int iter = 0;
+      {
+        std::lock_guard lock { sml_pairing_mutex };
+        salt_hex = sml_pairing.salt_hex;
+        iter = sml_pairing.iter;
+        verifier_hex = sml_pairing.verifier_hex;
+        legacy_hash = sml_pairing.hash_hex;
+      }
+      if (!verifier_hex.empty()) {
+        std::vector<std::uint8_t> salt, stored;
+        if (!sml_from_hex(salt_hex, salt) || !sml_from_hex(verifier_hex, stored)) {
+          return false;
+        }
+        const auto derived = sml_pbkdf2(password, salt, iter, sml_pairing_verifier_bytes);
+        return !derived.empty() && sml_constant_time_equal(derived, stored);
+      }
+      if (!legacy_hash.empty()) {
+        // Migration bridge: legacy unsalted SHA-256 comparison.
+        const auto digest = crypto::hash(password);
+        const auto digest_hex = sml_to_hex(digest);
+        return digest_hex.size() == legacy_hash.size() &&
+               CRYPTO_memcmp(digest_hex.data(), legacy_hash.data(), legacy_hash.size()) == 0;
+      }
+      // No credential configured yet (bootstrap): the caller is allowed to set
+      // the first verifier without a current password.
+      return true;
+    }
+
+    pair_password_check_t
+    check_pairing_password(const std::string &password, const std::string &peer_key) {
+      const auto now = std::chrono::steady_clock::now();
+
+      // 1) Locked bucket? Same limiter instance and rules as POST /sml/pair.
+      {
+        std::lock_guard lock { sml_pair_limit_mutex };
+        const auto entry = sml_pair_limit.find(peer_key);
+        if (entry != sml_pair_limit.end() && entry->second.locked_until > now) {
+          pair_password_check_t result;
+          result.result = pair_password_result_e::locked;
+          result.retry_after = static_cast<int>(
+            std::chrono::duration_cast<std::chrono::seconds>(entry->second.locked_until - now).count()) + 1;
+          return result;
+        }
+      }
+
+      std::string salt_hex, verifier_hex, legacy_hash;
+      int iter = 0;
+      {
+        std::lock_guard lock { sml_pairing_mutex };
+        salt_hex = sml_pairing.salt_hex;
+        iter = sml_pairing.iter;
+        verifier_hex = sml_pairing.verifier_hex;
+        legacy_hash = sml_pairing.hash_hex;
+      }
+
+      if (verifier_hex.empty() && legacy_hash.empty()) {
+        return { pair_password_result_e::no_secret, 0 };
+      }
+
+      bool ok = false;
+      if (!verifier_hex.empty()) {
+        std::vector<std::uint8_t> salt, stored;
+        if (sml_from_hex(salt_hex, salt) && sml_from_hex(verifier_hex, stored)) {
+          const auto derived = sml_pbkdf2(password, salt, iter, sml_pairing_verifier_bytes);
+          ok = !derived.empty() && sml_constant_time_equal(derived, stored);
+        }
+      }
+      else {
+        const auto digest_hex = sml_to_hex(crypto::hash(password));
+        ok = digest_hex.size() == legacy_hash.size() &&
+             CRYPTO_memcmp(digest_hex.data(), legacy_hash.data(), legacy_hash.size()) == 0;
+      }
+
+      if (ok) {
+        return { pair_password_result_e::ok, 0 };
+      }
+
+      // 2) Wrong password: record against the shared per-peer bucket, five
+      //    failures lock for 60 s — identical semantics to /sml/pair.
+      {
+        std::lock_guard lock { sml_pair_limit_mutex };
+        auto &entry = sml_pair_limit[peer_key];
+        if (entry.locked_until <= now) {
+          ++entry.failures;
+          if (entry.failures >= 5) {
+            entry.failures = 0;
+            entry.locked_until = now + std::chrono::seconds(60);
+            BOOST_LOG(warning) << "SMLPair: five wrong passwords from ["sv << peer_key << "], locked for 60s"sv;
+          }
+        }
+      }
+      return { pair_password_result_e::bad_password, 0 };
+    }
+
+    void
+    clear_pairing_password_failures(const std::string &peer_key) {
+      std::lock_guard lock { sml_pair_limit_mutex };
+      sml_pair_limit.erase(peer_key);
     }
 
     /**
@@ -1059,46 +1267,30 @@ namespace nvhttp {
         return;
       }
 
-      std::string stored_hash, device_name;
+      std::string device_name;
       {
         std::lock_guard lock { sml_pairing_mutex };
-        stored_hash = sml_pairing.hash_hex;
         device_name = sml_pairing.device_name;
       }
-      if (stored_hash.empty()) {
+
+      // 0.3-45: shared PBKDF2 verification + shared per-peer limiter bucket with
+      // POST /api/clients/import. Five wrong passwords lock for 60 s.
+      const auto check = check_pairing_password(password, peer_key);
+      if (check.result == pair_password_result_e::locked) {
+        nlohmann::json out;
+        out["error"] = "locked";
+        out["retry_after"] = check.retry_after;
+        response->write(web::StatusCode::too_many_requests, out.dump(), json_headers);
+        response->close_connection_after_response = true;
+        return;
+      }
+      if (check.result == pair_password_result_e::no_secret) {
         BOOST_LOG(warning) << "SMLPair: no pairing password configured yet, refused ["sv << peer_key << ']';
         response->write(web::StatusCode::unauthorized, R"({"error":"no_secret"})", json_headers);
         response->close_connection_after_response = true;
         return;
       }
-
-      const auto digest = crypto::hash(password);
-      std::string digest_hex;
-      digest_hex.reserve(64);
-      constexpr char hex[] = "0123456789abcdef";
-      for (const auto byte : digest) {
-        digest_hex += hex[byte >> 4];
-        digest_hex += hex[byte & 0x0F];
-      }
-      // Length-fixed comparison: every character is examined, so a wrong
-      // password never leaks how much of the digest matched.
-      unsigned difference = 0;
-      for (std::size_t i = 0; i < digest_hex.size(); ++i) {
-        difference |= static_cast<unsigned>(digest_hex[i] ^ stored_hash[i]);
-      }
-      if (difference != 0) {
-        {
-          std::lock_guard lock { sml_pair_limit_mutex };
-          auto &entry = sml_pair_limit[peer_key];
-          if (entry.locked_until <= now) {
-            ++entry.failures;
-            if (entry.failures >= 5) {
-              entry.failures = 0;
-              entry.locked_until = std::chrono::steady_clock::now() + std::chrono::seconds(60);
-              BOOST_LOG(warning) << "SMLPair: five wrong passwords from ["sv << peer_key << "], locked for 60s"sv;
-            }
-          }
-        }
+      if (check.result == pair_password_result_e::bad_password) {
         BOOST_LOG(warning) << "SMLPair: wrong password from ["sv << peer_key << ']';
         response->write(web::StatusCode::unauthorized, R"({"error":"bad_password"})", json_headers);
         response->close_connection_after_response = true;

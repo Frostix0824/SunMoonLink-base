@@ -70,9 +70,8 @@ namespace confighttp::web_install {
   /** The words shown at a route that used to be a page. Static text: nothing of the machine is in it. */
   inline std::string_view
   api_only_notice() {
-    return "SunMoonLink 主机管理面只提供 API（v0.3 不带网页界面）。\n"
-           "面板与设置都在桌面 App 里；本机地址是 https://127.0.0.1:47990 ，"
-           "调用需要 config\\local-auth.token（请求头 X-Sunshine-Local-Token）。\n"
+    return "SunMoonLink 主机管理面只提供 API：v0.3 不带前端页面，面板与设置都在桌面 App 里。\n"
+           "本机地址是 https://127.0.0.1:47990 ，调用需要 config\\local-auth.token（请求头 X-Sunshine-Local-Token）。\n"
            "This host exposes the management API only; the panel lives in the desktop App.\n";
   }
 }  // namespace confighttp::web_install

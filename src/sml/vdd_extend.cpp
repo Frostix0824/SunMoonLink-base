@@ -317,6 +317,39 @@ namespace {
     return r;
   }
 
+  /// 用 SetupAPI 的 PRESENT 枚举按实例路径拿 devnode。
+  /// 不能用 CM_Locate_DevNodeW(flags=0) 代替：这台机上它对 ROOT\DISPLAY\000x 这类
+  /// Root 枚举设备连「在场」也回 30（CR_NO_SUCH_DEVNODE），会把好设备误判成断开态。
+  bool
+  setupapi_find_present(const std::string &instance_id, unsigned long &dev_inst) {
+    dev_inst = 0;
+    HDEVINFO set { SetupDiGetClassDevsW(nullptr, nullptr, nullptr, DIGCF_ALLCLASSES | DIGCF_PRESENT) };
+    if (set == INVALID_HANDLE_VALUE || !set) {
+      return false;
+    }
+    const auto wanted { lower(instance_id) };
+    bool found { false };
+    for (DWORD i = 0;; ++i) {
+      SP_DEVINFO_DATA info {};
+      info.cbSize = sizeof(info);
+      if (!SetupDiEnumDeviceInfo(set, i, &info)) {
+        break;
+      }
+      wchar_t buf[512] {};
+      if (!SetupDiGetDeviceInstanceIdW(set, &info, buf, 512, nullptr)) {
+        continue;
+      }
+      if (lower(narrow(std::wstring { buf })) != wanted) {
+        continue;
+      }
+      dev_inst = info.DevInst;
+      found = true;
+      break;
+    }
+    SetupDiDestroyDeviceInfoList(set);
+    return found;
+  }
+
   /// 设备当前问题码：0=正常，22=禁用（CM_PROB_DISABLED），-1=查不到。
   /// 走 cfgmgr32 动态加载，避免给主机新增链接依赖。
   int
@@ -330,9 +363,14 @@ namespace {
       return -1;
     }
     unsigned long dev_inst { 0 };
-    const std::wstring wide_id { widen(instance_id) };
-    if (locate(&dev_inst, wide_id.c_str(), 0) != 0 || dev_inst == 0) {
-      return -1;
+    // 在场就走 SetupAPI 枚举拿 devInst；不在场才试 PHANTOM 定位（断开态节点）
+    if (!setupapi_find_present(instance_id, dev_inst)) {
+      const std::wstring wide_id { widen(instance_id) };
+      // CM_LOCATE_DEVNODE_PHANTOM = 0x1。不能写 0x4（那是 NOVALIDATION，跳过校验，
+      // 对根本不存在的实例也会返回 0，等于把错的当对的）。
+      if (locate(&dev_inst, wide_id.c_str(), 1) != 0 || dev_inst == 0) {
+        return -1;
+      }
     }
     unsigned long status { 0 };
     unsigned long problem { 0 };
@@ -342,6 +380,37 @@ namespace {
     return static_cast<int>(problem);
   }
 
+  /// 设备是否「连上了」（能被启用/占用）。
+  /// 判据只认 pnputil：`pnputil /enum-devices /instanceid` 的 Status 行是 Connected 才算连上。
+  /// 不能用 SetupAPI 的 DIGCF_PRESENT 或 Get-PnpDevice 的 Present —— 这台机上设备处于
+  /// 「禁用后不可启用（1167）」状态时，两者仍把它报成在场（实测矛盾）。
+  /// 判据两条同时成立才算 1167：Status: Disconnected + pnputil /enable-device 返 1167。
+  bool
+  device_connected(const std::string &instance_id) {
+    wchar_t windir[MAX_PATH] {};
+    if (!GetWindowsDirectoryW(windir, MAX_PATH)) {
+      return true;   // 读不到就按「连上了」走原逻辑，别因为探测失败误判
+    }
+    const std::wstring exe { std::wstring { windir } + L"\\System32\\pnputil.exe" };
+    const std::wstring args { L" /enum-devices /instanceid \"" + widen(instance_id) + L"\"" };
+    const auto r { run_process(exe + args) };
+    const auto lowered { lower(r.out) };
+    // pnputil 的标签随会话上下文变：交互管理员会话打英文 "Status:"，
+    // LocalSystem/SYSTEM 会话打本地化 "状态:"（实测 C 机 SYSTEM 上下文就是 `状态: 已断开连接`）。
+    // 两种标签都要认，否则在服务上下文里永远解析不到、把 1167 现场当「连上了」。
+    const bool has_label { lowered.find("status:") != std::string::npos
+                           || lowered.find("状态:") != std::string::npos
+                           || lowered.find("状态：") != std::string::npos };
+    if (!has_label) {
+      return true;   // 输出里没有 Status/状态 行（比如设备不存在），不在这里判
+    }
+    return lowered.find("disconnected") == std::string::npos
+           && lowered.find("已断开") == std::string::npos
+           && lowered.find("未连接") == std::string::npos;
+  }
+
+  /// 设备是否在 SetupAPI 的 PRESENT 枚举里（只用于拿 devInst 句柄，不代表「能用」）。
+
   std::string
   disable_device_with_pnputil(const std::string &instance_id) {
     wchar_t windir[MAX_PATH] {};
@@ -349,8 +418,10 @@ namespace {
       return "取 Windows 目录失败";
     }
     // 与助手完全同一套：同一个绝对路径、同一个 exe、同样参数
+    // 注意：pnputil 只认单斜杠（/disable-device）。写成 --disable-device 只会打印用法并 exit=1，
+    // 0.3-41 那版就是这么「两次都不生效」的，别再改回双横线。
     const std::wstring exe { std::wstring { windir } + L"\\System32\\pnputil.exe" };
-    const std::wstring args { L" --disable-device \"" + widen(instance_id) + L"\"" };
+    const std::wstring args { L" /disable-device \"" + widen(instance_id) + L"\"" };
     const auto r { run_process(exe + args) };
     return std::string { r.ok ? "pnputil ok " : "pnputil 失败 " } + r.out;
   }
@@ -382,7 +453,9 @@ namespace {
       params.ClassInstallHeader.cbSize = sizeof(SP_CLASSINSTALL_HEADER);
       params.ClassInstallHeader.InstallFunction = DIF_PROPERTYCHANGE;
       params.StateChange = DICS_DISABLE;
-      params.Scope = DICS_FLAG_GLOBAL;
+      // 0.3-41 收尾：这里以前是 DICS_FLAG_GLOBAL。全局禁用会把设备打成「非 present」，
+      // 重启后 pnputil 只回 1167「设备没有连接」，整个扩展档就再也起不来。改成配置级。
+      params.Scope = DICS_FLAG_CONFIGSPECIFIC;
       params.HwProfile = 0;
       if (SetupDiSetClassInstallParams(set, &info, &params.ClassInstallHeader, sizeof(params))
           && SetupDiCallClassInstaller(DIF_PROPERTYCHANGE, set, &info)) {
@@ -391,8 +464,9 @@ namespace {
       break;
     }
     SetupDiDestroyDeviceInfoList(set);
-    BOOST_LOG(warning) << "[VDD] SetupAPI 兜底禁用：目标="sv << instance_id << "，找到="sv << (found ? "yes"sv : "no"sv)
-                       << "，调用成功="sv << (called ? "yes"sv : "no"sv) << "，复核 problem="sv << device_problem_code(instance_id);
+    BOOST_LOG(warning) << "[VDD] SetupAPI 兜底禁用（配置级 DICS_FLAG_CONFIGSPECIFIC）：目标="sv << instance_id
+                       << "，找到="sv << (found ? "yes"sv : "no"sv) << "，调用成功="sv << (called ? "yes"sv : "no"sv)
+                       << "，复核 problem="sv << device_problem_code(instance_id);
     return found && called && device_problem_code(instance_id) == 22;
   }
 
@@ -442,9 +516,18 @@ namespace {
       return f;
     }
     const int problem { device_problem_code(instance) };
+    const bool connected { device_connected(instance) };
     const bool disabled { problem == 22 };
     f.detail = "目标=" + instance + "（硬件ID 校验通过 MttVDD），当前 problem=" + std::to_string(problem)
+             + (connected ? "" : "（pnputil 报 Status: Disconnected，即「禁用后不可启用/1167」现场）")
              + "，快照要求 " + (want_disabled ? "disabled" : "enabled");
+    if (!connected) {
+      // 1167 现场的设备不会真的出屏，等效于「没启用」；这里不去碰它（禁用也没意义），
+      // 下次 prepare 的启用链路会用 CM_Enable_DevNode + 父节点重扫把它拉回来。
+      f.detail += "；1167 现场等效于未启用，宿主不去动它，启用由启用链路自愈";
+      f.satisfied = true;
+      return f;
+    }
     if (want_disabled && !disabled) {
       f.acted = true;
       // 必须真的收回去：pnputil 两次 + SetupAPI 一层，不许只打一条 Error 就继续启动
@@ -901,6 +984,14 @@ namespace sml::vdd_extend {  // 内部回滚：调用方必须已持 g_mutex（�
   status() {
     std::lock_guard lock { g_mutex };
 
+    // 半开/断开没修好时，状态接口直接说原因：客户端据此把「扩展虚拟屏」置灰，而不是点进去黑屏
+    const auto block { session_block_reason() };
+    if (!block.empty()) {
+      auto o { fail("status", block) };
+      o.detail = "扩展虚拟屏已置灰：先把设备收回禁用态或跑一遍安装器修复，再开会话";
+      return o;
+    }
+
     const auto st { assistant_status() };
     if (!st.reachable) {
       auto o { fail("status", "虚拟屏不可用：" + st.raw) };
@@ -978,6 +1069,16 @@ namespace sml::vdd_extend {  // 内部回滚：调用方必须已持 g_mutex（�
       if (reply.rfind("OK|", 0) != 0) {
         pipe_call("mark_restored");
         g_snapshot_text.clear();
+        // 断开态救不回来时，别只说一句「启用失败」：把明确错误抬到 UI，并置灰扩展档
+        if (reply.rfind("ERR|device_disconnected|", 0) == 0) {
+          const auto text { reply.substr(std::strlen("ERR|device_disconnected|")) };
+          BOOST_LOG(error) << "[VDD] 启用链路自愈失败（设备断开且三步都没救回来）："sv << text;
+          set_block(text);
+          auto o { fail("enable", text) };
+          o.detail = "扩展虚拟屏已置灰：设备处于断开状态，跑安装器修复后重试";
+          o.target = g_target;
+          return o;
+        }
         return fail("enable", "启用设备失败：" + reply);
       }
       BOOST_LOG(info) << "[VDD] 设备已启用："sv << reply;
@@ -1325,7 +1426,11 @@ namespace sml::vdd_extend {  // 内部回滚：调用方必须已持 g_mutex（�
       BOOST_LOG(error) << "[VDD] 启动自检：恢复失败："sv << r.error;
       // 恢复失败时再看设备到底收回来没有：收回来了就不拦会话，没收回来才拦
       const auto instance { recorded_instance_id() };
-      if (!instance.empty() && device_problem_code(instance) != 22) {
+      if (!instance.empty() && !device_connected(instance)) {
+        // 1167 现场（pnputil 报 Disconnected）：不是「忘了收回禁用」，而是设备连不上、启用被 1167 挡住
+        set_block("虚拟显示设备处于断开状态，请跑安装器修复（" + instance + "）");
+      }
+      else if (!instance.empty() && device_problem_code(instance) != 22) {
         set_block("虚拟屏未能恢复，请跑修复（设备仍在启用态：" + instance + "）");
       }
     }

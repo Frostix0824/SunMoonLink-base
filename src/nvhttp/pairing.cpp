@@ -573,6 +573,23 @@ namespace nvhttp {
             if (!out) throw std::runtime_error("unable to rewrite state file");
           }
         }
+        // 0.3-45b F5-a hardening: re-read what was actually written instead of
+        // trusting the string patch. If either list still does not start with
+        // '[', the temp file is abandoned (the fail_guard removes it) and the
+        // previous state file stays untouched.
+        {
+          bool ok = true;
+          for (const auto *key : { "named_devices", "sml_peers" }) {
+            if (std::string { state_file_list_kind(temporary_path.string(), key) } != "array") {
+              BOOST_LOG(error) << "state: post-write check FAIL, "sv << key << " is not an array";
+              ok = false;
+            }
+          }
+          if (!ok) {
+            throw std::runtime_error("post-write check failed");
+          }
+          BOOST_LOG(info) << "state: post-write check ok";
+        }
 #ifdef _WIN32
         if (!MoveFileExW(temporary_path.c_str(), state_path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
           throw std::runtime_error("unable to replace state file");

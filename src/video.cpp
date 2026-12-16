@@ -3707,10 +3707,14 @@ namespace video {
     // This can be temporarily reduced later if VRR input activity boost is active.
     const auto base_minimum_frame_time = minimum_frame_time_for_vrr(config.framerate, config::video.minimum_fps_target);
     if (config::video.minimum_fps_target > 0) {
-      BOOST_LOG(info) << "Minimum frame time set to "sv << base_minimum_frame_time.count() << "ms, based on minimum_fps_target "sv << config::video.minimum_fps_target << " fps."sv;
+      BOOST_LOG(info) << "Minimum frame time set to "sv << base_minimum_frame_time.count() << "ms (= 1 x "sv
+                      << (1000.0 / config::video.minimum_fps_target) << "ms frame period), based on minimum_fps_target "sv
+                      << config::video.minimum_fps_target << " fps."sv;
     }
     else {
-      BOOST_LOG(info) << "Minimum frame time set to "sv << base_minimum_frame_time.count() << "ms, based on client-requested target framerate "sv << config.framerate << "."sv;
+      BOOST_LOG(info) << "Minimum frame time set to "sv << base_minimum_frame_time.count() << "ms (= 2 x "sv
+                      << (1000.0 / std::max(config.framerate, 1)) << "ms frame period), based on client-requested target framerate "sv
+                      << config.framerate << " fps."sv;
     }
 
     const auto input_activity_boost_policy = make_input_activity_boost_policy({

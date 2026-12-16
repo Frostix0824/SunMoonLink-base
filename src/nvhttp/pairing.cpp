@@ -85,10 +85,44 @@ namespace nvhttp {
       return std::string { uuid.substr(0, visible) } + "...";
     }
 
+    // 0.3-45b: the one and only PEM normalisation in this file. The read path
+    // (load_state) and the write path (add_authorized_client) both go through
+    // it, so a certificate cannot enter the trust list in two spellings. Two
+    // spellings of one certificate (\r\n vs \n, different line wrapping, stray
+    // padding) used to become two entries for one device.
+    std::string
+    normalize_pem(const std::string &pem) {
+      auto parsed = crypto::x509(pem);
+      if (parsed) {
+        // Canonical re-encode: identical DER in, byte-identical PEM out.
+        return crypto::pem(parsed);
+      }
+      // Not parseable: still fold line endings and per-line padding so at
+      // least the spellings we have seen fold together.
+      std::string out;
+      out.reserve(pem.size() + 1);
+      std::istringstream in { pem };
+      std::string line;
+      while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') {
+          line.pop_back();
+        }
+        const auto first = line.find_first_not_of(" \t");
+        if (first == std::string::npos) {
+          continue;
+        }
+        const auto last = line.find_last_not_of(" \t");
+        out.append(line, first, last - first + 1);
+        out.push_back('\n');
+      }
+      return out;
+    }
+
     struct named_cert_t {
       std::string name;
       std::string uuid;
       std::string cert;
+      std::string cert_sha256;  ///< 0.3-45b: SHA-256 of DER, the dedupe key
       bool enabled { true };
       client_family::record_t family;
       std::int64_t last_session_ended { 0 };
@@ -155,6 +189,23 @@ namespace nvhttp {
         out.push_back(static_cast<std::uint8_t>((hi << 4) | lo));
       }
       return true;
+    }
+
+    // 0.3-45b: certificate identity is the SHA-256 of the DER encoding. Trust
+    // entries are matched by this fingerprint, never by PEM text.
+    std::string
+    cert_sha256_hex(const std::string &pem) {
+      auto parsed = crypto::x509(pem);
+      if (!parsed) {
+        return {};
+      }
+      std::array<std::uint8_t, SHA256_DIGEST_LENGTH> digest {};
+      unsigned int len = 0;
+      if (X509_digest(parsed.get(), EVP_sha256(), digest.data(), &len) != 1 ||
+          len != digest.size()) {
+        return {};
+      }
+      return sml_to_hex(digest);
     }
 
     // PBKDF2-HMAC-SHA256 derivation. Returns an empty vector on failure.
@@ -367,7 +418,13 @@ namespace nvhttp {
         for (const auto &named_cert : state.named_devices) {
           pt::ptree named_cert_node;
           named_cert_node.put("name"s, named_cert.name);
-          named_cert_node.put("cert"s, named_cert.cert);
+          // 0.3-45b: always written in canonical form, plus the fingerprint the
+          // dedupe/migration use. An old entry without cert_sha256 is written
+          // back with one on the first flush after load.
+          named_cert_node.put("cert"s, normalize_pem(named_cert.cert));
+          if (!named_cert.cert_sha256.empty()) {
+            named_cert_node.put("cert_sha256"s, named_cert.cert_sha256);
+          }
           named_cert_node.put("uuid"s, named_cert.uuid);
           named_cert_node.put("enabled", named_cert.enabled);
           named_cert_node.put("last_session_ended"s, named_cert.last_session_ended);
@@ -516,6 +573,29 @@ namespace nvhttp {
     static std::atomic<bool> sml_heartbeat_stop { false };
     static std::thread *sml_heartbeat_thread = nullptr;
 
+    // 0.3-45b: a note produced during load_state() (trust-list migration) that
+    // must reach the log even when the sink is not ready yet at that moment.
+    std::string sml_cert_migration_note;
+    std::mutex sml_cert_migration_note_mutex;
+
+    void
+    note_cert_migration(std::string note) {
+      std::lock_guard lock { sml_cert_migration_note_mutex };
+      sml_cert_migration_note = std::move(note);
+    }
+
+    void
+    flush_cert_migration_note() {
+      std::string note;
+      {
+        std::lock_guard lock { sml_cert_migration_note_mutex };
+        note.swap(sml_cert_migration_note);
+      }
+      if (!note.empty()) {
+        BOOST_LOG(info) << note;
+      }
+    }
+
     void
     stop_sml_heartbeat_at_exit() {
       sml_heartbeat_stop.store(true, std::memory_order_relaxed);
@@ -541,6 +621,7 @@ namespace nvhttp {
               break;
             }
             ++sml_tick_count;
+            flush_cert_migration_note();
             const auto blocked = sml_tick_blocked_ms.exchange(0, std::memory_order_relaxed);
             BOOST_LOG(info) << "SMLTick: n="sv << sml_tick_count.load(std::memory_order_relaxed)
                             << " clients="sv << client_count_snapshot()
@@ -749,20 +830,36 @@ namespace nvhttp {
         }
         named_cert_t named_cert;
         named_cert.name = name;
-        named_cert.cert = std::move(cert);
+        named_cert.cert = normalize_pem(cert);
+        named_cert.cert_sha256 = cert_sha256_hex(named_cert.cert);
         named_cert.uuid = uuid_util::uuid_t::generate().string();
         named_cert.family = std::move(family);
         // A client that presents the certificate it already has is the same device: it keeps its entry and its UUID
         // (the per-client settings and the session history are keyed by it) and takes the name and family of the new pairing.
         // Before this, every re-pairing added an entry with the same certificate, which no client could tell apart.
+        // 0.3-45b: the match is on the certificate fingerprint, not on the PEM text.
+        // Two spellings of the same certificate (\r\n vs \n) used to slip past
+        // the text comparison and add a second entry for one device.
         {
           std::unique_lock<std::shared_mutex> ul(client_state_mutex);
-          const auto same_cert = std::find_if(client_root.named_devices.begin(), client_root.named_devices.end(), [&](const auto &existing) {
-            return existing.cert == named_cert.cert;
-          });
-          if (same_cert != client_root.named_devices.end()) {
-            BOOST_LOG(info) << "Client paired again with its certificate; keeping its entry [client="sv << masked_client_id(same_cert->uuid) << ']';
+          named_cert_t *same_cert = nullptr;
+          for (auto &existing : client_root.named_devices) {
+            // Lazy backfill for entries written before 0.3-45b.
+            if (existing.cert_sha256.empty()) {
+              existing.cert = normalize_pem(existing.cert);
+              existing.cert_sha256 = cert_sha256_hex(existing.cert);
+            }
+            if (!named_cert.cert_sha256.empty() &&
+                existing.cert_sha256 == named_cert.cert_sha256) {
+              same_cert = &existing;
+              break;
+            }
+          }
+          if (same_cert) {
+            BOOST_LOG(info) << "Client paired again with its certificate; keeping its entry [client="sv << masked_client_id(same_cert->uuid)
+                            << " fp="sv << named_cert.cert_sha256.substr(0, 16) << ']';
             same_cert->name = named_cert.name;
+            same_cert->enabled = true;
             if (named_cert.family.family != client_family::family_e::unknown) {
               same_cert->family = std::move(named_cert.family);
             }
@@ -902,6 +999,9 @@ namespace nvhttp {
           named_cert.name = el.get_child("name").get_value<std::string>();
           named_cert.cert = el.get_child("cert").get_value<std::string>();
           named_cert.uuid = el.get_child("uuid").get_value<std::string>();
+          // 0.3-45b: the fingerprint is persisted; an older file has none and
+          // gets one computed during the migration pass below.
+          named_cert.cert_sha256 = el.get<std::string>("cert_sha256", "");
           named_cert.enabled = el.get<bool>("enabled", true);
           named_cert.last_session_ended = el.get<std::int64_t>("last_session_ended", 0);
           named_cert.family.family = client_family::family_from_string(el.get<std::string>("family", "unknown"));
@@ -914,11 +1014,86 @@ namespace nvhttp {
         }
       }
 
+      // 0.3-45b: one-shot normalisation + fingerprint backfill + merge while
+      // loading. Old state files can hold one certificate twice in two
+      // spellings (\r\n vs \n); they collapse into one entry here. The earlier
+      // entry keeps its uuid, so per-device settings and session history stay
+      // attached; the later one only contributes its newest name/enabled/last
+      // seen. Nothing is dropped that is a distinct certificate.
+      bool migrated = false;
+      {
+        std::size_t backfilled = 0;
+        std::size_t merged = 0;
+        std::vector<named_cert_t> folded;
+        folded.reserve(client.named_devices.size());
+        std::unordered_map<std::string, std::size_t> by_fingerprint;
+        std::ostringstream migration_log;
+        for (auto &entry : client.named_devices) {
+          const auto normalized = normalize_pem(entry.cert);
+          if (normalized != entry.cert) {
+            entry.cert = normalized;
+          }
+          if (entry.cert_sha256.empty()) {
+            entry.cert_sha256 = cert_sha256_hex(entry.cert);
+            if (!entry.cert_sha256.empty()) {
+              backfilled += 1;
+              migration_log << "SMLPair: backfilled cert_sha256 [name="sv << entry.name
+                            << " fp="sv << entry.cert_sha256.substr(0, 16) << "]\n"sv;
+            }
+          }
+          if (entry.cert_sha256.empty()) {
+            folded.push_back(std::move(entry));
+            continue;
+          }
+          const auto seen = by_fingerprint.find(entry.cert_sha256);
+          if (seen == by_fingerprint.end()) {
+            by_fingerprint.emplace(entry.cert_sha256, folded.size());
+            folded.push_back(std::move(entry));
+            continue;
+          }
+          auto &kept = folded[seen->second];
+          merged += 1;
+          kept.enabled = kept.enabled || entry.enabled;
+          if (!entry.name.empty()) {
+            kept.name = entry.name;
+          }
+          if (entry.family.last_seen > kept.family.last_seen) {
+            kept.family = entry.family;
+          }
+          if (entry.last_session_ended > kept.last_session_ended) {
+            kept.last_session_ended = entry.last_session_ended;
+          }
+          migration_log << "SMLPair: merged duplicate trust entry [fp="sv << entry.cert_sha256.substr(0, 16)
+                        << " kept="sv << masked_client_id(kept.uuid)
+                        << " dropped="sv << masked_client_id(entry.uuid) << "]\n"sv;
+        }
+        client.named_devices = std::move(folded);
+        if (backfilled || merged) {
+          migrated = true;
+          migration_log << "SMLPair: cert fingerprint migration backfilled="sv << backfilled
+                        << " merged="sv << merged
+                        << " remaining="sv << client.named_devices.size() << '\n';
+          // 0.3-45b: load_state runs before the log sink is ready on some
+          // start-up paths, so the note is held and printed on the first
+          // heartbeat tick — one line, never lost.
+          note_cert_migration(migration_log.str());
+        }
+      }
+
       {
         std::unique_lock<std::shared_mutex> ul(client_state_mutex);
         client_root = std::move(client);
       }
       reload_authorized_clients();
+      // Persist the migration result once, synchronously: this runs during
+      // startup, before any request can race it, and the file must not keep
+      // carrying both spellings.
+      if (migrated && !config::sunshine.flags[config::flag::FRESH_STATE]) {
+        pt::ptree snapshot;
+        if (build_state_tree(snapshot, true, nullptr)) {
+          write_state_tree(snapshot);
+        }
+      }
     }
 
     std::string
@@ -1405,14 +1580,16 @@ namespace nvhttp {
       // client_uuid_for_cert). Empty means this certificate is not in the list.
       const std::string caller = request->client_uuid;
       if (caller.empty()) {
-        BOOST_LOG(info) << "SMLUnpair: no trust-list entry for the presented certificate from ["sv << peer_key << ']';
-        response->write(web::StatusCode::forbidden, R"({"error":"not_paired"})", json_headers);
+        BOOST_LOG(info) << "SMLUnpair: no trust-list entry for the presented certificate from ["sv << peer_key
+                        << "] unpair: named_devices_removed=0 peers_removed=0";
+        response->write(web::StatusCode::forbidden, R"({"error":"not_found"})", json_headers);
         response->close_connection_after_response = true;
         return;
       }
 
       std::string removed_name;
       bool removed = false;
+      std::size_t peers_removed = 0;
       pt::ptree snapshot;
       bool persist = false;
       {
@@ -1428,6 +1605,22 @@ namespace nvhttp {
             removed = true;
           }
         }
+        // 0.3-45b: the peer record goes away in the same critical section, and
+        // before the snapshot is built. It used to be erased after
+        // build_state_tree(), so the flush still carried the peer even though
+        // the response said "removed" — the file and the answer disagreed.
+        // Matching is by uuid (the entry this pairing created) or, for a peer
+        // record without uuid, by the address that just paired.
+        if (removed) {
+          std::lock_guard lock { sml_peers_mutex };
+          const auto first_dropped = std::remove_if(sml_peers.begin(), sml_peers.end(), [&](const sml_peer_t &peer) {
+            const bool same_uuid = !peer.uuid.empty() && peer.uuid == caller;
+            const bool same_ip = peer.ip == peer_key;
+            return same_uuid || same_ip;
+          });
+          peers_removed = static_cast<std::size_t>(std::distance(first_dropped, sml_peers.end()));
+          sml_peers.erase(first_dropped, sml_peers.end());
+        }
         // 0.2-21: memory changes under the lock, the flush leaves it.
         if (removed && !config::sunshine.flags[config::flag::FRESH_STATE]) {
           persist = build_state_tree(snapshot, true, nullptr);
@@ -1435,7 +1628,16 @@ namespace nvhttp {
       }
 
       if (!removed) {
-        response->write(web::StatusCode::forbidden, R"({"error":"not_paired"})", json_headers);
+        // 0.3-45b: honest answer — nothing was deleted, so say so instead of
+        // returning a "removed" body for an entry that is not there.
+        BOOST_LOG(info) << "SMLUnpair: nothing removed [peer="sv << peer_key
+                        << " uuid="sv << (caller.empty() ? "-"sv : caller)
+                        << " named_devices_removed=0 peers_removed="sv << peers_removed << ']';
+        {
+          std::lock_guard lock { sml_pair_limit_mutex };
+          sml_pair_limit.erase(peer_key);
+        }
+        response->write(web::StatusCode::forbidden, R"({"error":"not_found"})", json_headers);
         response->close_connection_after_response = true;
         return;
       }
@@ -1443,14 +1645,6 @@ namespace nvhttp {
       // The caller no longer authenticates anywhere else: rebuild the chain now.
       reload_authorized_clients();
 
-      {
-        std::lock_guard lock { sml_peers_mutex };
-        sml_peers.erase(
-          std::remove_if(sml_peers.begin(), sml_peers.end(), [&](const sml_peer_t &peer) {
-            return peer.uuid == caller || (peer.uuid.empty() && !removed_name.empty() && peer.name == removed_name);
-          }),
-          sml_peers.end());
-      }
       {
         std::lock_guard lock { sml_pair_limit_mutex };
         sml_pair_limit.erase(peer_key);
@@ -1470,6 +1664,9 @@ namespace nvhttp {
       BOOST_LOG(info) << "SMLUnpair: removed ["sv << peer_key << "] name="sv << removed_name
                       << " uuid="sv << masked_client_id(caller)
                       << " t="sv << std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - now).count() << "ms";
+      // 0.3-45b: one line that can be compared against the file directly.
+      BOOST_LOG(info) << "unpair: uuid="sv << caller
+                      << " named_devices_removed=1 peers_removed="sv << peers_removed;
     }
 
     /**

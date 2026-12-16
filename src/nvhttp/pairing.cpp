@@ -356,6 +356,67 @@ namespace nvhttp {
                        << ", PATH: " << request->path;
     }
 
+    // 0.3-45b F5-a: state lists are JSON arrays. Files edited by hand (or written
+    // by an older build) can carry "", null or no key at all; every reader goes
+    // through these two helpers so no branch has to defend itself.
+    const char *
+    state_node_kind(const pt::ptree &tree, const std::string &path) {
+      const auto node = tree.get_child_optional(path);
+      if (!node) {
+        return "missing";
+      }
+      if (node->data().empty()) {
+        return "array";
+      }
+      if (node->data() == "null") {
+        return "null";
+      }
+      return "string";
+    }
+
+    bool
+    state_node_is_array(const pt::ptree &tree, const std::string &path) {
+      return std::string { state_node_kind(tree, path) } == "array";
+    }
+
+    // 0.3-45b F5-a: property_tree cannot tell `""` from `[]` — both surface as a
+    // leaf without data. Look at the raw file text instead, so a damaged list is
+    // still detected, logged and rewritten as [] on the next flush.
+    const char *
+    state_file_list_kind(const std::string &path, const std::string &key) {
+      std::ifstream in { path };
+      if (!in.is_open()) {
+        return "missing";
+      }
+      const std::string text { std::istreambuf_iterator<char> { in }, std::istreambuf_iterator<char> {} };
+      const std::string needle = "\"" + key + "\"";
+      const auto key_pos = text.find(needle);
+      if (key_pos == std::string::npos) {
+        return "missing";
+      }
+      auto pos = text.find(':', key_pos + needle.size());
+      if (pos == std::string::npos) {
+        return "missing";
+      }
+      pos += 1;
+      while (pos < text.size() && std::isspace(static_cast<unsigned char>(text[pos]))) {
+        pos += 1;
+      }
+      if (pos >= text.size()) {
+        return "missing";
+      }
+      switch (text[pos]) {
+        case '[':
+          return "array";
+        case '"':
+          return "string";
+        case 'n':
+          return "null";
+        default:
+          return "string";
+      }
+    }
+
     // Builds the whole state tree from memory. Cheap: a few KB of JSON nodes.
     // The caller holds client_mutation_mutex while a mutation of that memory is
     // in flight; nothing here touches the disk.
@@ -455,6 +516,14 @@ namespace nvhttp {
       static std::mutex write_mutex;
       std::lock_guard write_lock { write_mutex };
       const auto state_path = state_file_path();
+      // 0.3-45b F5-a: refuse to persist a list that is not a list. A damaged
+      // node never reaches the disk from here; the caller keeps the old file.
+      for (const auto *key : { "root.named_devices", "root.sml_peers" }) {
+        if (!state_node_is_array(root, key)) {
+          BOOST_LOG(error) << "state: refusing to write, "sv << key << " is not an array";
+          return false;
+        }
+      }
       try {
         auto temporary_path = state_path;
         temporary_path += ".tmp";
@@ -473,6 +542,37 @@ namespace nvhttp {
         }
         state_file.close();
         if (!state_file) throw std::runtime_error("unable to close state file");
+        // 0.3-45b F5-a: boost::property_tree has no representation for an empty
+        // JSON array — an empty container is serialised as "". Rewrite those two
+        // keys to [] so the file stays type-correct and the next load is clean.
+        {
+          std::ifstream in { temporary_path };
+          if (!in.is_open()) {
+            throw std::runtime_error("unable to reopen state file");
+          }
+          std::string text { std::istreambuf_iterator<char> { in }, std::istreambuf_iterator<char> {} };
+          in.close();
+          bool patched = false;
+          for (const auto *key : { "named_devices", "sml_peers" }) {
+            const std::string pattern = "\"" + std::string { key } + "\": \"\"";
+            const std::string replacement = "\"" + std::string { key } + "\": []";
+            std::size_t pos = 0;
+            while ((pos = text.find(pattern, pos)) != std::string::npos) {
+              text.replace(pos, pattern.size(), replacement);
+              pos += replacement.size();
+              patched = true;
+            }
+          }
+          if (patched) {
+            std::ofstream out { temporary_path, std::ios::trunc };
+            if (!out.is_open()) {
+              throw std::runtime_error("unable to rewrite state file");
+            }
+            out << text;
+            out.flush();
+            if (!out) throw std::runtime_error("unable to rewrite state file");
+          }
+        }
 #ifdef _WIN32
         if (!MoveFileExW(temporary_path.c_str(), state_path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
           throw std::runtime_error("unable to replace state file");
@@ -944,6 +1044,16 @@ namespace nvhttp {
       }
       http::unique_id = std::move(*unique_id_p);
 
+      bool coerced = false;
+      for (const auto *key : { "named_devices", "sml_peers" }) {
+        const std::string kind { state_file_list_kind(state_path.string(), key) };
+        if (kind != "array") {
+          BOOST_LOG(warning) << "state: "sv << key << " was "sv << kind << ", coerced to []";
+          coerced = true;
+        }
+      }
+
+      std::string local_device_name;
       {
         std::lock_guard lock { sml_pairing_mutex };
         sml_pairing.hash_hex = tree.get<std::string>("root.sml_pairing_hash", "");
@@ -951,6 +1061,7 @@ namespace nvhttp {
         sml_pairing.iter = tree.get<int>("root.sml_pairing_iter", 0);
         sml_pairing.verifier_hex = tree.get<std::string>("root.sml_pairing_verifier", "");
         sml_pairing.device_name = tree.get<std::string>("root.sml_device_name", "");
+        local_device_name = sml_pairing.device_name;
         if (sml_pairing.verifier_hex.empty() && !sml_pairing.hash_hex.empty()) {
           // Old state file with only the unsalted SHA-256. It stays usable for
           // the transition window; the panel pushes a PBKDF2 verifier on its
@@ -961,13 +1072,19 @@ namespace nvhttp {
       {
         std::lock_guard lock { sml_peers_mutex };
         sml_peers.clear();
-        if (tree.get_child_optional("root.sml_peers")) {
+        if (state_node_is_array(tree, "root.sml_peers")) {
           for (auto &[_, node] : tree.get_child("root.sml_peers")) {
             sml_peer_t peer;
             peer.ip = node.get<std::string>("ip", "");
             peer.name = node.get<std::string>("name", "");
             peer.uuid = node.get<std::string>("uuid", "");
             peer.at = node.get<std::int64_t>("at", 0);
+            // 0.3-45b F5-b: the entry must carry the peer's own device name. A
+            // stored name equal to this machine's name is a leftover from an
+            // older build; fall back to the ip the peer really came from.
+            if (peer.name.empty() || peer.name == local_device_name) {
+              peer.name = peer.ip;
+            }
             if (!peer.ip.empty()) {
               sml_peers.push_back(std::move(peer));
             }
@@ -993,8 +1110,8 @@ namespace nvhttp {
         }
       }
 
-      if (root.count("named_devices")) {
-        for (auto &[_, el] : root.get_child("named_devices")) {
+      if (state_node_is_array(tree, "root.named_devices")) {
+        for (auto &[_, el] : tree.get_child("root.named_devices")) {
           named_cert_t named_cert;
           named_cert.name = el.get_child("name").get_value<std::string>();
           named_cert.cert = el.get_child("cert").get_value<std::string>();
@@ -1084,11 +1201,31 @@ namespace nvhttp {
         std::unique_lock<std::shared_mutex> ul(client_state_mutex);
         client_root = std::move(client);
       }
+      // 0.3-45b F5-a/F5-b: a peer row whose uuid is no longer in the trust list
+      // is a leftover (unpair, a wiped/damaged file, or an old build). Drop it so
+      // the peer list never outlives the certificate it describes.
+      {
+        std::lock_guard lock { sml_peers_mutex };
+        const auto before = sml_peers.size();
+        const auto &devices = client_root.named_devices;
+        sml_peers.erase(
+          std::remove_if(sml_peers.begin(), sml_peers.end(), [&](const sml_peer_t &peer) {
+            return std::none_of(devices.begin(), devices.end(), [&](const named_cert_t &device) {
+              return !peer.uuid.empty() && peer.uuid == device.uuid;
+            });
+          }),
+          sml_peers.end());
+        const auto dropped = before - sml_peers.size();
+        if (dropped) {
+          BOOST_LOG(info) << "state: dropped stale sml_peers entries="sv << dropped;
+          coerced = true;
+        }
+      }
       reload_authorized_clients();
       // Persist the migration result once, synchronously: this runs during
       // startup, before any request can race it, and the file must not keep
       // carrying both spellings.
-      if (migrated && !config::sunshine.flags[config::flag::FRESH_STATE]) {
+      if ((migrated || coerced) && !config::sunshine.flags[config::flag::FRESH_STATE]) {
         pt::ptree snapshot;
         if (build_state_tree(snapshot, true, nullptr)) {
           write_state_tree(snapshot);
@@ -1479,6 +1616,10 @@ namespace nvhttp {
         }
         auto canonical_cert = crypto::pem(parsed);
         const std::string client_name = peer_name.empty() ? std::string { "SunMoonLink" } : peer_name;
+        // 0.3-45b F5-b: the peer row must carry the peer's own reported device
+        // name. If the peer reported nothing, or echoed this machine's name back
+        // (old build behaviour), the row falls back to the peer's ip.
+        const std::string peer_entry_name = (peer_name.empty() || peer_name == device_name) ? peer_key : client_name;
         sml_pair_trace_start = now;
         const auto uuid = add_authorized_client(client_name, std::move(canonical_cert), client_family::record_t {});
         sml_pair_trace_start.reset();
@@ -1495,7 +1636,7 @@ namespace nvhttp {
           bool merged = false;
           for (auto &peer : sml_peers) {
             if (peer.ip == peer_key) {
-              peer.name = client_name;
+              peer.name = peer_entry_name;
               peer.uuid = uuid;
               peer.at = at;
               merged = true;
@@ -1503,11 +1644,26 @@ namespace nvhttp {
             }
           }
           if (!merged) {
-            sml_peers.push_back({ peer_key, client_name, uuid, at });
+            sml_peers.push_back({ peer_key, peer_entry_name, uuid, at });
             constexpr std::size_t max_peers { 64 };
             if (sml_peers.size() > max_peers) {
               sml_peers.erase(sml_peers.begin());
             }
+          }
+        }
+        // 0.3-45b F5-b: the peer row is written after the trust entry, so the
+        // snapshot taken inside add_authorized_client no longer has it. Submit a
+        // fresh one (the coalescing writer keeps only the latest pending tree,
+        // so this replaces the older snapshot instead of racing it).
+        if (!config::sunshine.flags[config::flag::FRESH_STATE]) {
+          pt::ptree peer_snapshot;
+          bool built = false;
+          {
+            std::lock_guard mutation_lock { client_mutation_mutex };
+            built = build_state_tree(peer_snapshot, true, nullptr);
+          }
+          if (built) {
+            persist_state_async(std::move(peer_snapshot));
           }
         }
         // 0.2-21: add_authorized_client already queued the flush; this second

@@ -886,6 +886,18 @@ namespace platf {
     virtual capture_e
     sample(std::vector<float> &frame_buffer) = 0;
 
+    /**
+     * @brief Re-initializes the capture chain in place after a failure or a format change.
+     * @return `capture_e::ok` when capture resumed, `capture_e::reinit` when the endpoint itself is gone and the
+     *         whole chain has to be opened again, `capture_e::error` when the attempt failed and may be retried.
+     * @note Platforms that cannot re-initialize in place keep returning `capture_e::error`, which makes the caller
+     *       retry (backing off) instead of leaving the stream without audio.
+     */
+    virtual capture_e
+    rebuild() {
+      return capture_e::error;
+    }
+
     virtual ~mic_t() = default;
   };
 

@@ -594,6 +594,13 @@ namespace platf::audio {
     sample(std::vector<float> &sample_out) override {
       auto sample_size = sample_out.size();
 
+      // A capture client that waits on an event nobody signals looks alive but delivers nothing at all: no packet
+      // for two seconds is treated as a failure, which forces a rebuild instead of a stream without sound.
+      if (last_data_at && std::chrono::steady_clock::now() - *last_data_at > 2s) {
+        BOOST_LOG(warning) << "Audio capture: no packet for 2s, rebuilding the capture client"sv;
+        return capture_e::reinit;
+      }
+
       // Refill the sample buffer if needed
       while (sample_buf_pos - std::begin(sample_buf) < sample_size) {
         auto capture_result = _fill_buffer();
@@ -623,6 +630,11 @@ namespace platf::audio {
 
     int
     init(std::uint32_t sample_rate, std::uint32_t frame_size, std::uint32_t channels_out, bool continuous, std::optional<std::wstring> selected_device_id) {
+      this->frame_size = frame_size;
+      this->channels = channels_out;
+      this->continuous_audio = continuous;
+      this->selected_device_id = std::move(selected_device_id);
+
       audio_event.reset(CreateEventA(nullptr, FALSE, FALSE, nullptr));
       if (!audio_event) {
         BOOST_LOG(error) << "Couldn't create Event handle"sv;
@@ -630,9 +642,7 @@ namespace platf::audio {
         return -1;
       }
 
-      HRESULT status;
-
-      status = CoCreateInstance(
+      HRESULT status = CoCreateInstance(
         CLSID_MMDeviceEnumerator,
         nullptr,
         CLSCTX_ALL,
@@ -652,74 +662,126 @@ namespace platf::audio {
         return -1;
       }
 
-      device_t device;
-      if (selected_device_id) {
-        auto status = device_enum->GetDevice(selected_device_id->c_str(), &device);
-        if (FAILED(status)) {
-          BOOST_LOG(error) << "Couldn't open the selected audio sink [0x"sv << util::hex(status).to_string_view() << ']';
+      HRESULT open_status = S_OK;
+      const char *open_step = "device";
+      if (open_client(&open_status, &open_step) != 0) {
+        BOOST_LOG(error) << "Couldn't open the audio capture client ("sv << open_step << "): [0x"sv << util::hex(open_status).to_string_view() << ']';
+        return -1;
+      }
+
+      return 0;
+    }
+
+    /**
+     * @brief Opens the capture client on the selected (or default) endpoint.
+     * @note Only the IAudioClient is rebuilt: the device enumerator, the event handle and the sample buffer are kept
+     *       across re-initializations, so a format change never tears the whole chain down.
+     * @param failed_status Receives the HRESULT of the failing step.
+     * @param failed_step Receives the name of the failing step, for the retry log.
+     * @return 0 when capture started, -1 with `failed_status`/`failed_step` set otherwise.
+     */
+    int
+    open_client(HRESULT *failed_status, const char **failed_step) {
+      *failed_status = S_OK;
+      *failed_step = "event";
+
+      if (!audio_event) {
+        audio_event.reset(CreateEventA(nullptr, FALSE, FALSE, nullptr));
+        if (!audio_event) {
+          *failed_status = E_OUTOFMEMORY;
           return -1;
         }
       }
       else {
-        device = default_device(device_enum);
-        if (!device) {
+        ResetEvent(audio_event.get());
+      }
+
+      *failed_step = "get-device";
+      device_t opened_device;
+      if (selected_device_id) {
+        auto status = device_enum->GetDevice(selected_device_id->c_str(), &opened_device);
+        if (FAILED(status)) {
+          *failed_status = status;
           return -1;
         }
       }
+      else {
+        opened_device = default_device(device_enum);
+        if (!opened_device) {
+          // E_NOTFOUND here means "no playback device right now", not "this endpoint is gone"
+          *failed_status = AUDCLNT_E_ENDPOINT_CREATE_FAILED;
+          *failed_step = "no-default-device";
+          return -1;
+        }
+      }
+      device = std::move(opened_device);
 
+      *failed_step = "format";
+      audio_client_t opened_client;
       for (const auto &format : formats) {
-        if (format.channel_count != channels_out) {
+        if (format.channel_count != channels) {
           BOOST_LOG(debug) << "Skipping audio format ["sv << format.name << "] with channel count ["sv
-                           << format.channel_count << " != "sv << channels_out << ']';
+                           << format.channel_count << " != "sv << channels << ']';
           continue;
         }
 
         BOOST_LOG(debug) << "Trying audio format ["sv << format.name << ']';
-        audio_client = make_audio_client(device, format);
+        opened_client = make_audio_client(device, format);
 
-        if (audio_client) {
+        if (opened_client) {
           BOOST_LOG(debug) << "Found audio format ["sv << format.name << ']';
-          channels = channels_out;
           break;
         }
       }
 
-      if (!audio_client) {
+      if (!opened_client) {
+        *failed_status = AUDCLNT_E_UNSUPPORTED_FORMAT;
         BOOST_LOG(error) << "Couldn't find supported format for audio"sv;
         return -1;
       }
 
+      *failed_step = "buffer-size";
       REFERENCE_TIME default_latency;
-      audio_client->GetDevicePeriod(&default_latency, nullptr);
+      opened_client->GetDevicePeriod(&default_latency, nullptr);
       default_latency_ms = default_latency / 1000;
-      continuous_audio = continuous;
 
       std::uint32_t frames;
-      status = audio_client->GetBufferSize(&frames);
+      HRESULT status = opened_client->GetBufferSize(&frames);
       if (FAILED(status)) {
+        *failed_status = status;
         BOOST_LOG(error) << "Couldn't acquire the number of audio frames [0x"sv << util::hex(status).to_string_view() << ']';
-
         return -1;
       }
 
-      // *2 --> needs to fit double
-      sample_buf = util::buffer_t<float> { std::max(frames, frame_size) * 2 * channels_out };
+      // *2 --> needs to fit double; the buffer is reused whenever it is already big enough
+      const auto needed = std::max(frames, frame_size) * 2 * channels;
+      if (sample_buf.size() == 0 || sample_buf.size() < needed) {
+        sample_buf = util::buffer_t<float> { needed };
+      }
       sample_buf_pos = std::begin(sample_buf);
 
-      status = audio_client->GetService(IID_IAudioCaptureClient, (void **) &audio_capture);
+      *failed_step = "capture-client";
+      audio_capture_t opened_capture;
+      status = opened_client->GetService(IID_IAudioCaptureClient, (void **) &opened_capture);
       if (FAILED(status)) {
+        *failed_status = status;
         BOOST_LOG(error) << "Couldn't initialize audio capture client [0x"sv << util::hex(status).to_string_view() << ']';
-
         return -1;
       }
 
-      status = audio_client->SetEventHandle(audio_event.get());
+      *failed_step = "event-handle";
+      status = opened_client->SetEventHandle(audio_event.get());
       if (FAILED(status)) {
+        *failed_status = status;
         BOOST_LOG(error) << "Couldn't set event handle [0x"sv << util::hex(status).to_string_view() << ']';
-
         return -1;
       }
 
+      *failed_step = "mmcss";
+      if (mmcss_task_handle) {
+        AvRevertMmThreadCharacteristics(mmcss_task_handle);
+        mmcss_task_handle = NULL;
+      }
       {
         DWORD task_index = 0;
         mmcss_task_handle = AvSetMmThreadCharacteristics("Pro Audio", &task_index);
@@ -728,14 +790,71 @@ namespace platf::audio {
         }
       }
 
-      status = audio_client->Start();
+      *failed_step = "start";
+      status = opened_client->Start();
       if (FAILED(status)) {
+        *failed_status = status;
         BOOST_LOG(error) << "Couldn't start recording [0x"sv << util::hex(status).to_string_view() << ']';
 
+        if (mmcss_task_handle) {
+          AvRevertMmThreadCharacteristics(mmcss_task_handle);
+          mmcss_task_handle = NULL;
+        }
         return -1;
       }
 
+      audio_client = std::move(opened_client);
+      audio_capture = std::move(opened_capture);
+      last_data_at = std::chrono::steady_clock::now();
       return 0;
+    }
+
+    /**
+     * @brief Stops and releases everything the client owns, keeping the event handle and the sample buffer.
+     * @note Every failure path runs through here, so no half-initialized client is ever left behind.
+     */
+    void
+    teardown_client() {
+      if (audio_client) {
+        audio_client->Stop();
+      }
+
+      audio_capture.reset();
+      audio_client.reset();
+      device.reset();
+
+      if (mmcss_task_handle) {
+        AvRevertMmThreadCharacteristics(mmcss_task_handle);
+        mmcss_task_handle = NULL;
+      }
+
+      if (sample_buf.size() > 0) {
+        sample_buf_pos = std::begin(sample_buf);
+      }
+    }
+
+    capture_e
+    rebuild() override {
+      teardown_client();
+
+      HRESULT status = S_OK;
+      const char *step = "device";
+      if (open_client(&status, &step) == 0) {
+        return capture_e::ok;
+      }
+
+      teardown_client();
+
+      // Only an endpoint that is gone justifies opening the whole chain again
+      if (status == HRESULT_FROM_WIN32(ERROR_NOT_FOUND) || status == AUDCLNT_E_DEVICE_INVALIDATED ||
+          status == AUDCLNT_E_SERVICE_NOT_RUNNING || status == AUDCLNT_E_ENDPOINT_CREATE_FAILED) {
+        BOOST_LOG(warning) << "Audio capture: the endpoint is gone at "sv << step << " [0x"sv << util::hex(status).to_string_view()
+                           << "], opening the chain again"sv;
+        return capture_e::reinit;
+      }
+
+      BOOST_LOG(warning) << "Audio capture: client rebuild failed at "sv << step << " [0x"sv << util::hex(status).to_string_view() << ']';
+      return capture_e::error;
     }
 
     ~mic_wasapi_t() override {
@@ -833,6 +952,8 @@ namespace platf::audio {
 
         sample_buf_pos += n;
 
+        last_data_at = std::chrono::steady_clock::now();
+
         audio_capture->ReleaseBuffer(block_aligned.audio_sample_size);
       }
 
@@ -864,6 +985,11 @@ namespace platf::audio {
     float *sample_buf_pos;
     int channels;
     bool continuous_audio;
+
+    // In-place re-initialization keeps these: only the IAudioClient is replaced
+    std::uint32_t frame_size = 0;
+    std::optional<std::wstring> selected_device_id;
+    std::optional<std::chrono::steady_clock::time_point> last_data_at;
 
     HANDLE mmcss_task_handle = NULL;
   };

@@ -632,49 +632,84 @@ namespace audio {
     const std::uint8_t *capture_mapping = stream.mapping;
     auto mic = open_microphone(applied_host_audio, capture_channels, capture_mapping);
 
-    // Opens the capture endpoint again until it works or the stream ends. The system losing its default playback device while
-    // streaming waits for a new one (one line in the log); any other failure is tried again every 5 seconds.
-    // Nothing is opened while there is no default device (the open would only repeat its own error every second), and the host-playback
-    // switch is read again before every attempt: a change made while this waits applies as soon as the capture opens.
+    // Re-initialization never leaves this thread. The capture client is rebuilt in place first (same endpoint, same
+    // event handle, same buffer); only an endpoint that is really gone opens the whole chain again. A failed attempt
+    // retries with a growing delay (1s, 2s, 5s, then every 10s) for as long as the stream lives, so a broken
+    // re-initialization can never leave the stream without sound.
     audio_default_wait::once_per_session_t said_once;
-    auto reopen_microphone = [&](bool &applied) -> std::unique_ptr<platf::mic_t> {
-      auto waiting_fg = util::fail_guard([&]() { ref->capture_waiting_for_device.store(false); });
+    int reinit_seq = 0;
+    auto reinit_capture = [&](const char *why) -> bool {
+      ++reinit_seq;
+      const auto started = std::chrono::steady_clock::now();
+      std::uint32_t attempt = 0;
+      auto say_ok = [&]() {
+        const auto secs = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - started).count();
+        BOOST_LOG(info) << "Audio capture: reinit #"sv << reinit_seq << " ok after "sv << secs << 's';
+        ref->capture_waiting_for_device.store(false);
+      };
+
       while (!shutdown_event->peek()) {
-        if (control->default_output_missing()) {
-          if (said_once.first(audio_default_wait::reason::no_default)) {
-            BOOST_LOG(warning) << "The default playback device is gone; the stream goes on without sound until one is available again"sv;
-          }
-          ref->capture_waiting_for_device.store(true);
-          control->wait_for_default_output(1s);
-          continue;
-        }
+        ++attempt;
+        std::string reason = why;
+
+        // The host-playback switch is read again before every attempt: a change made while this waits applies here
         const bool desired = host_audio();
-        if (desired != applied) {
-          if (target_sink_for(desired) != target_sink_for(applied) && !apply_host_audio_sink(desired)) {
-            BOOST_LOG(error) << "Audio capture: failed to switch audio sink for host_audio change"sv;
-            return nullptr;
+        if (desired != applied_host_audio) {
+          if (target_sink_for(desired) != target_sink_for(applied_host_audio)) {
+            mic.reset();
+            if (!apply_host_audio_sink(desired)) {
+              reason = "failed to switch the audio sink";
+            }
           }
-          applied = desired;
+          applied_host_audio = desired;
         }
-        auto reopened = open_microphone(applied, capture_channels, capture_mapping);
-        if (reopened) {
-          return reopened;
+
+        bool endpoint_gone = !mic;
+        if (mic) {
+          const auto rebuilt = mic->rebuild();
+          if (rebuilt == platf::capture_e::ok) {
+            say_ok();
+            return true;
+          }
+          endpoint_gone = rebuilt == platf::capture_e::reinit;
+          if (!endpoint_gone && reason == why) {
+            reason = "the capture client could not be rebuilt";
+          }
         }
-        BOOST_LOG(warning) << "Couldn't re-initialize audio input"sv;
-        shutdown_event->view(5s);
+
+        if (endpoint_gone) {
+          // The endpoint itself is gone: the one case where the whole chain is opened again
+          mic.reset();
+          if (control->default_output_missing()) {
+            if (said_once.first(audio_default_wait::reason::no_default)) {
+              BOOST_LOG(warning) << "The default playback device is gone; the stream goes on without sound until one is available again"sv;
+            }
+            ref->capture_waiting_for_device.store(true);
+            reason = "no default playback device";
+          }
+          else if (auto reopened = open_microphone(applied_host_audio, capture_channels, capture_mapping)) {
+            mic = std::move(reopened);
+            say_ok();
+            return true;
+          }
+          else {
+            reason = "could not open the capture endpoint";
+          }
+        }
+
+        // 1s, 2s, 5s, then every 10s: the delay stops growing at 10 seconds and the attempts never stop
+        static const std::uint32_t backoff_ms[] = { 1000, 2000, 5000, 10000 };
+        const auto delay_ms = backoff_ms[std::min<std::uint32_t>(attempt, 4) - 1];
+        BOOST_LOG(warning) << "Audio capture: reinit #"sv << reinit_seq << " failed ("sv << reason << "), retry in "sv
+                           << delay_ms / 1000 << 's';
+        shutdown_event->view(std::chrono::milliseconds { delay_ms });
       }
-      return nullptr;
+
+      return false;
     };
-    if (!mic && control->default_output_missing()) {
-      // the device went away between the wait and the first open: wait for it again
-      mic = reopen_microphone(applied_host_audio);
-      if (!mic) {
-        return;  // the stream ended while waiting
-      }
-    }
-    if (!mic) {
-      BOOST_LOG(error) << "Audio capture: failed to initialize microphone";
-      return;
+
+    if (!mic && !reinit_capture("first open failed")) {
+      return;  // the stream ended while waiting
     }
 
     // Audio is initialized, so we don't want to print the failure message
@@ -697,24 +732,12 @@ namespace audio {
     const int frame_size = config.packetDuration * stream.sampleRate / 1000;
 
     while (!shutdown_event->peek()) {
-      const bool desired_host_audio = host_audio();
-      if (desired_host_audio != applied_host_audio) {
-        if (target_sink_for(desired_host_audio) != target_sink_for(applied_host_audio)) {
-          mic.reset();
-          if (!apply_host_audio_sink(desired_host_audio)) {
-            BOOST_LOG(error) << "Audio capture: failed to switch audio sink for host_audio change"sv;
-            return;
-          }
-          applied_host_audio = desired_host_audio;
-          mic = reopen_microphone(applied_host_audio);
-          if (!mic) {
-            return;  // only the end of the stream leaves it empty
-          }
-        }
-        else {
-          applied_host_audio = desired_host_audio;
+      if (host_audio() != applied_host_audio) {
+        if (!reinit_capture("host playback switched")) {
+          return;  // the stream ended while waiting
         }
       }
+
       std::vector<float> sample_buffer;
       // the capture layout can change with the host-playback switch: the size follows the current one
       sample_buffer.resize(frame_size * capture_channels);
@@ -726,15 +749,14 @@ namespace audio {
         case platf::capture_e::timeout:
           continue;
         case platf::capture_e::reinit:
-          BOOST_LOG(info) << "Reinitializing audio capture"sv;
-          mic.reset();
-          mic = reopen_microphone(applied_host_audio);
-          if (!mic) {
+        case platf::capture_e::error:
+        default:
+          // Any other result (including the no-packet health check) rebuilds the capture chain instead of
+          // ending the thread, which is what left the stream without sound before
+          if (!reinit_capture("capture failed")) {
             return;  // the stream ended while waiting
           }
           continue;
-        default:
-          return;
       }
 
       if (capture_channels != stream.channelCount) {

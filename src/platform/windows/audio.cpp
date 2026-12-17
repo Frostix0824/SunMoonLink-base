@@ -955,6 +955,38 @@ namespace platf::audio {
         last_data_at = std::chrono::steady_clock::now();
 
         audio_capture->ReleaseBuffer(block_aligned.audio_sample_size);
+
+        // —— 0.3-06h H1：采集回调时刻（每 10 s 一窗）——
+        // 记录每次回调的墙钟、帧数、与上次回调的间隔。它只统计，不改变采集行为。
+        // 判据：ACAP maxgap 大 ↔ 采集线程被饿死；ACAP 干净而客户端 pgap 大 ↔ 网络成簇。
+        {
+          const long long now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     std::chrono::system_clock::now().time_since_epoch()).count();
+          static long long acap_last = 0, acap_win_start = 0;
+          static long long acap_cb = 0, acap_sumframes = 0, acap_maxgap = 0, acap_win_idx = 0;
+          if (acap_win_start == 0) {
+            acap_win_start = now_ms;
+            acap_last = now_ms;
+          }
+          if (acap_last != 0) {
+            const long long gap = now_ms - acap_last;
+            if (gap > acap_maxgap) {
+              acap_maxgap = gap;
+            }
+          }
+          acap_last = now_ms;
+          ++acap_cb;
+          acap_sumframes += (long long) block_aligned.audio_sample_size;
+          if (now_ms - acap_win_start >= 10000) {
+            BOOST_LOG(info) << "ACAP win=" << acap_win_idx << " cb=" << acap_cb
+                            << " maxgap=" << acap_maxgap << " sumframes=" << acap_sumframes;
+            ++acap_win_idx;
+            acap_cb = 0;
+            acap_sumframes = 0;
+            acap_maxgap = 0;
+            acap_win_start = now_ms;
+          }
+        }
       }
 
       if (status == AUDCLNT_E_DEVICE_INVALIDATED) {

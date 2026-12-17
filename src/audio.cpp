@@ -4,6 +4,9 @@
  */
 // standard includes
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <optional>
 #include <thread>
 
@@ -440,6 +443,37 @@ namespace audio {
 
       packet.fake_resize(bytes);
       packets->raise(channel_data, std::move(packet));
+
+      // —— 0.3-06h H1：编码/发包时刻落盘 ——
+      // 200 包/s，不能进主日志（会把 sunshine.log 冲爆，也会拖慢编码线程）。
+      // 路径由环境变量 SML_AENC_LOG 指定，没设就整段跳过；每 200 包（约 1 s）flush 一次。
+      {
+        static FILE *aenc_fp = nullptr;
+        static bool aenc_tried = false;
+        static long long aenc_seq = 0;
+        if (!aenc_tried) {
+          aenc_tried = true;
+          const char *path = std::getenv("SML_AENC_LOG");
+          // 默认落在 ProgramData：主机以服务（LocalSystem）运行，那里一定可写。
+          const char *fallback = "C:\\ProgramData\\SunMoonLink\\aenc.log";
+          const char *use = (path && *path) ? path : fallback;
+          aenc_fp = std::fopen(use, "w");
+          if (aenc_fp) {
+            BOOST_LOG(info) << "AENC log: " << use;
+          }
+          else {
+            BOOST_LOG(warning) << "AENC log 打不开，跳过发包时刻记录: " << use;
+          }
+        }
+        if (aenc_fp) {
+          const long long t = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::system_clock::now().time_since_epoch()).count();
+          std::fprintf(aenc_fp, "pkt=%lld t=%lld\n", ++aenc_seq, t);
+          if ((aenc_seq % 200) == 0) {
+            std::fflush(aenc_fp);
+          }
+        }
+      }
     }
   }
 

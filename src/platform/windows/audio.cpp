@@ -7,6 +7,7 @@
 // platform includes
 #include "src/startup_gate.h"
 #include <audioclient.h>
+#include <audiopolicy.h>
 #include <avrt.h>
 #include <chrono>
 #include <mmdeviceapi.h>
@@ -588,17 +589,103 @@ namespace platf::audio {
     std::atomic_bool default_render_device_changed_flag;
   };
 
+  /**
+   * @brief Number of *foreign* render sessions currently active on the endpoint.
+   * @details WASAPI loopback legitimately delivers no packets while nothing else renders on the endpoint: the engine
+   *          idles and the driver stops feeding the capture client. That state is "idle", not a failure — rebuilding
+   *          cannot create audio nobody is playing, which is exactly how 0.3-06h turned one idle endpoint into 148
+   *          rebuild attempts that all logged "ok" while no packet ever arrived.
+   *          Sessions owned by this process are excluded: our own virtual sink renders on the same endpoint and would
+   *          otherwise make every idle endpoint look busy (observed in the 0.3-06i first run).
+   * @return count of active sessions not owned by this process. 0 also when the endpoint cannot be enumerated, which
+   *         keeps the rebuild storm away (a eventually-arriving packet needs no rebuild).
+   */
+  static int
+  endpoint_foreign_active_sessions(IMMDevice *dev) {
+    if (!dev) {
+      return 0;
+    }
+
+    IAudioSessionManager2 *manager = nullptr;
+    if (FAILED(dev->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr, (void **) &manager)) || !manager) {
+      return 0;
+    }
+
+    const DWORD self = GetCurrentProcessId();
+    int active = 0;
+    IAudioSessionEnumerator *sessions = nullptr;
+    if (SUCCEEDED(manager->GetSessionEnumerator(&sessions)) && sessions) {
+      int count = 0;
+      if (SUCCEEDED(sessions->GetCount(&count))) {
+        for (int i = 0; i < count; ++i) {
+          IAudioSessionControl *session = nullptr;
+          if (SUCCEEDED(sessions->GetSession(i, &session)) && session) {
+            AudioSessionState state {};
+            if (SUCCEEDED(session->GetState(&state)) && state == AudioSessionStateActive) {
+              DWORD owner = 0;
+              IAudioSessionControl2 *session2 = nullptr;
+              if (SUCCEEDED(session->QueryInterface(__uuidof(IAudioSessionControl2), (void **) &session2)) && session2) {
+                if (FAILED(session2->GetProcessId(&owner))) {
+                  owner = 0;
+                }
+                session2->Release();
+              }
+
+              if (owner != self) {
+                ++active;
+              }
+            }
+            session->Release();
+          }
+        }
+      }
+      sessions->Release();
+    }
+
+    manager->Release();
+    return active;
+  }
+
   class mic_wasapi_t: public mic_t {
   public:
     capture_e
     sample(std::vector<float> &sample_out) override {
       auto sample_size = sample_out.size();
 
-      // A capture client that waits on an event nobody signals looks alive but delivers nothing at all: no packet
-      // for two seconds is treated as a failure, which forces a rebuild instead of a stream without sound.
+      // Nothing for two seconds is not automatically a failure: an idle endpoint (nobody else rendering on it) never
+      // feeds loopback packets. 0.3-06h rebuilt on every 2 s of silence: 148 rebuilds, all logged "ok", zero packets
+      // ever arrived. Rebuilding cannot create audio nobody is playing, and it does not repair a real stall either
+      // (that same run only recovered when the audio service was restarted). So this is now *reported*, never rebuilt:
+      // the AOUT counter in the encode thread is the single source of truth for "did the host really deliver packets".
       if (last_data_at && std::chrono::steady_clock::now() - *last_data_at > 2s) {
-        BOOST_LOG(warning) << "Audio capture: no packet for 2s, rebuilding the capture client"sv;
-        return capture_e::reinit;
+        const auto silent_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now() - *last_data_at).count();
+
+        // Re-enumerating sessions is COM work: do it at most once a second, not once per 5 ms frame
+        if (!idle_checked_at || std::chrono::steady_clock::now() - *idle_checked_at > 1s) {
+          idle_checked_at = std::chrono::steady_clock::now();
+          foreign_sessions = endpoint_foreign_active_sessions(device.get());
+        }
+
+        // Only a *foreign* session that keeps rendering without packets is worth an ERROR: it means real audio is
+        // playing on the host and the capture path is not delivering it.
+        if (!idle_announced || std::chrono::steady_clock::now() - *idle_announced_at > 10s) {
+          idle_announced = true;
+          idle_announced_at = std::chrono::steady_clock::now();
+          const auto detail = "poll=0x" + std::string { util::hex(last_poll_status).to_string_view() } +
+                              " next=" + std::to_string(last_poll_packet_size) +
+                              " sessions=" + std::to_string(foreign_sessions);
+
+          if (foreign_sessions > 0) {
+            BOOST_LOG(error) << "host audio unavailable: no packet for "sv << silent_ms
+                             << "ms while "sv << foreign_sessions << " render session(s) play ("sv << detail
+                             << "), padding silence, not rebuilding (rebuild is proven ineffective)"sv;
+          }
+          else {
+            BOOST_LOG(warning) << "Audio capture: endpoint idle (no foreign render session) for "sv << silent_ms
+                               << "ms, padding silence, no rebuild ("sv << detail << ')';
+          }
+        }
       }
 
       // Refill the sample buffer if needed
@@ -783,10 +870,27 @@ namespace platf::audio {
         mmcss_task_handle = NULL;
       }
       {
+        // 0.3-06i I5：MMCSS 关联失败一直只打出 [0x00000000]，说明调用前没清最后一个错误码，拿到的不是真因。
+        // 先把错误码清零，再带上基础优先级（升高优先级必须在 MMCSS 之前设，且失败也要记录）。
+        if (!boost_process_priority_logged) {
+          boost_process_priority_logged = true;
+          if (!SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS)) {
+            BOOST_LOG(warning) << "Couldn't set process priority class [0x"sv
+                               << util::hex(GetLastError()).to_string_view() << ']';
+          }
+        }
+
         DWORD task_index = 0;
+        SetLastError(0);
         mmcss_task_handle = AvSetMmThreadCharacteristics("Pro Audio", &task_index);
+        const DWORD mmcss_error = GetLastError();
         if (!mmcss_task_handle) {
-          BOOST_LOG(error) << "Couldn't associate audio capture thread with Pro Audio MMCSS task [0x" << util::hex(GetLastError()).to_string_view() << ']';
+          BOOST_LOG(error) << "Couldn't associate audio capture thread with Pro Audio MMCSS task [0x"sv
+                           << util::hex(mmcss_error).to_string_view() << "] tid="sv << GetCurrentThreadId();
+        }
+        else {
+          BOOST_LOG(info) << "Audio capture: mmcss ok task=0x"sv << util::hex(task_index).to_string_view()
+                          << " tid="sv << GetCurrentThreadId();
         }
       }
 
@@ -806,7 +910,36 @@ namespace platf::audio {
       audio_client = std::move(opened_client);
       audio_capture = std::move(opened_capture);
       last_data_at = std::chrono::steady_clock::now();
+      packets_since_open = 0;
+      idle_checked_at.reset();
+      idle_announced = false;
       return 0;
+    }
+
+    /**
+     * @brief Waits up to `budget` for *real samples* from the freshly opened client.
+     * @details "Start() returned S_OK" is not success. 0.3-06h logged `reinit #1..#42 ok after 0s` while the stream
+     *          received nothing at all, so a rebuild is only a success when at least one packet actually arrived.
+     * @return true when at least one packet was pulled; false when the budget ran out with none.
+     */
+    bool
+    verify_real_samples(std::chrono::milliseconds budget) {
+      const auto deadline = std::chrono::steady_clock::now() + budget;
+      while (std::chrono::steady_clock::now() < deadline) {
+        if (packets_since_open > 0) {
+          return true;
+        }
+
+        switch (_fill_buffer()) {
+          case capture_e::ok:
+          case capture_e::timeout:
+            break;
+          default:
+            return packets_since_open > 0;
+        }
+      }
+
+      return packets_since_open > 0;
     }
 
     /**
@@ -840,7 +973,20 @@ namespace platf::audio {
       HRESULT status = S_OK;
       const char *step = "device";
       if (open_client(&status, &step) == 0) {
-        return capture_e::ok;
+        // 真的出包才算成功：300 ms 内必须拉到至少一个包；拉不到时只有"端点没有别的渲染会话"才算成功，
+        // 因为那种状态下无包是合法的（谁也没在放），重建也变不出声音。
+        if (verify_real_samples(std::chrono::milliseconds { 300 })) {
+          return capture_e::ok;
+        }
+
+        if (endpoint_foreign_active_sessions(device.get()) == 0) {
+          BOOST_LOG(info) << "Audio capture: reinit opened, endpoint idle (no foreign render session), padding silence"sv;
+          return capture_e::ok;
+        }
+
+        BOOST_LOG(warning) << "Audio capture: reinit opened but no samples in 300ms, treating as failure"sv;
+        teardown_client();
+        return capture_e::error;
       }
 
       teardown_client();
@@ -913,8 +1059,7 @@ namespace platf::audio {
       for (
         status = audio_capture->GetNextPacketSize(&packet_size);
         SUCCEEDED(status) && packet_size > 0;
-        status = audio_capture->GetNextPacketSize(&packet_size)) {
-        DWORD buffer_flags;
+        status = audio_capture->GetNextPacketSize(&packet_size)) {        DWORD buffer_flags;
         status = audio_capture->GetBuffer(
           (BYTE **) &sample_aligned.samples,
           &block_aligned.audio_sample_size,
@@ -953,6 +1098,7 @@ namespace platf::audio {
         sample_buf_pos += n;
 
         last_data_at = std::chrono::steady_clock::now();
+        ++packets_since_open;
 
         audio_capture->ReleaseBuffer(block_aligned.audio_sample_size);
 
@@ -989,6 +1135,11 @@ namespace platf::audio {
         }
       }
 
+      // 0.3-06i I2：把这一轮空转的真实返回值留下来，判 idle/卡死时一起打出去。
+      // GetNextPacketSize 成功但 packet_size=0 是"没有包"，不是一个错误码——这是不许靠猜的部分。
+      last_poll_status = status;
+      last_poll_packet_size = packet_size;
+
       if (status == AUDCLNT_E_DEVICE_INVALIDATED) {
         return capture_e::reinit;
       }
@@ -1022,6 +1173,16 @@ namespace platf::audio {
     std::uint32_t frame_size = 0;
     std::optional<std::wstring> selected_device_id;
     std::optional<std::chrono::steady_clock::time_point> last_data_at;
+
+    // 0.3-06i：真出包判据与"空闲/卡死"区分
+    std::uint64_t packets_since_open = 0;                                    // 本次 open_client 之后真实收到的包数
+    std::optional<std::chrono::steady_clock::time_point> idle_checked_at;     // 上次枚举会话的时刻（1 s 节流）
+    int foreign_sessions = 0;                                                // 端点上非本进程的活跃渲染会话数
+    bool idle_announced = false;
+    std::optional<std::chrono::steady_clock::time_point> idle_announced_at;
+    bool boost_process_priority_logged = false;
+    HRESULT last_poll_status = S_OK;                                          // 最近一次 GetNextPacketSize 的返回值
+    std::uint32_t last_poll_packet_size = 0;                                  // 同一轮的 packet_size
 
     HANDLE mmcss_task_handle = NULL;
   };

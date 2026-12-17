@@ -4,8 +4,10 @@
  */
 // standard includes
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <mutex>
 #include <cstdlib>
 #include <optional>
 #include <thread>
@@ -40,6 +42,55 @@ namespace audio {
   using sample_queue_t = std::shared_ptr<safe::queue_t<std::vector<float>>>;
 
   namespace {
+    // —— 0.3-06i I7：主机真出包观测（AOUT）的跨线程计数 ——
+    // 编码线程只累加，采集线程每 10 s 打一行；这样"一个包都没有"的窗口也会被报出来。
+    constexpr std::size_t kAoutHistSize = 256;
+    std::atomic<long long> g_aout_pkt { 0 };
+    std::atomic<long long> g_aout_last_ms { 0 };
+    std::atomic<long long> g_aout_gap_max { 0 };
+    std::mutex g_aout_mu;
+    long long g_aout_enc_us[kAoutHistSize] {};
+    std::size_t g_aout_enc_pos = 0, g_aout_enc_n = 0;
+
+    /**
+     * @brief Prints one AOUT window and clears the counters.
+     * @param force Print even when the window still looks empty (used on teardown so the last window is not lost).
+     */
+    void
+    aout_dump_window(bool force = false) {
+      static long long win_idx = 0;
+      static auto win_start = std::chrono::steady_clock::now();
+
+      const auto now = std::chrono::steady_clock::now();
+      if (!force && now - win_start < 10s) {
+        return;
+      }
+
+      long long hist[kAoutHistSize] {};
+      std::size_t n = 0;
+      {
+        std::lock_guard lock { g_aout_mu };
+        n = g_aout_enc_n;
+        for (std::size_t i = 0; i < n; ++i) {
+          hist[i] = g_aout_enc_us[(g_aout_enc_pos + kAoutHistSize - n + i) % kAoutHistSize];
+        }
+        g_aout_enc_n = 0;
+        g_aout_enc_pos = 0;
+      }
+
+      std::sort(hist, hist + n);
+      const long long p95 = n ? hist[std::min<std::size_t>(n - 1, (std::size_t) (n * 0.95))] : 0;
+
+      BOOST_LOG(info) << "AOUT win="sv << win_idx << " pkt="sv << g_aout_pkt.load()
+                      << " gap="sv << g_aout_gap_max.load() << " enc_us="sv << p95;
+
+      ++win_idx;
+      g_aout_pkt = 0;
+      g_aout_gap_max = 0;
+      g_aout_last_ms = 0;
+      win_start = now;
+    }
+
     void
     free_avcodec_ctx(AVCodecContext *ctx) {
       avcodec_free_context(&ctx);
@@ -434,7 +485,10 @@ namespace audio {
     while (auto sample = samples->pop()) {
       buffer_t packet { 1400 };
 
+      const auto enc_t0 = std::chrono::steady_clock::now();
       int bytes = opus_multistream_encode_float(opus.get(), sample->data(), frame_size, std::begin(packet), packet.size());
+      const auto enc_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                            std::chrono::steady_clock::now() - enc_t0).count();
       if (bytes < 0) {
         BOOST_LOG(error) << "Couldn't encode audio: "sv << opus_strerror(bytes);
         packets->stop();
@@ -473,6 +527,26 @@ namespace audio {
             std::fflush(aenc_fp);
           }
         }
+      }
+
+      // —— 0.3-06i I7：真出包计数 ——
+      // 只记数，不在这里打日志：一个包都没编出来时这段循环根本不执行，自己打日志就永远看不到 pkt=0。
+      // 输出由采集线程每 10 s 统一打（AOUT win/pkt/gap/enc_us），所以 pkt=0 的窗口也会被如实报出来。
+      {
+        const long long now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   std::chrono::steady_clock::now().time_since_epoch()).count();
+        const long long prev = g_aout_last_ms.exchange(now_ms);
+        if (prev != 0) {
+          long long gap = g_aout_gap_max.load();
+          while (now_ms - prev > gap && !g_aout_gap_max.compare_exchange_weak(gap, now_ms - prev)) {}
+        }
+
+        ++g_aout_pkt;
+
+        std::lock_guard lock { g_aout_mu };
+        g_aout_enc_us[g_aout_enc_pos] = enc_us;
+        g_aout_enc_pos = (g_aout_enc_pos + 1) % kAoutHistSize;
+        g_aout_enc_n = std::min(g_aout_enc_n + 1, kAoutHistSize);
       }
     }
   }
@@ -676,7 +750,9 @@ namespace audio {
       ++reinit_seq;
       const auto started = std::chrono::steady_clock::now();
       std::uint32_t attempt = 0;
+      std::uint32_t consec_fail = 0;
       auto say_ok = [&]() {
+        consec_fail = 0;
         const auto secs = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - started).count();
         BOOST_LOG(info) << "Audio capture: reinit #"sv << reinit_seq << " ok after "sv << secs << 's';
         ref->capture_waiting_for_device.store(false);
@@ -711,7 +787,16 @@ namespace audio {
           }
         }
 
-        if (endpoint_gone) {
+        // 0.3-06i I4：连续 5 次拿不到真出包就升级动作——只重建客户端已经证明没用，得整条链重来
+        // （释放音频对象、重新 CoCreateInstance 取 endpoint、重新 GetMixFormat、重新 Initialize）。
+        // 仍然不行就按 ERROR 对外可见，10 s 退避永不放弃；不自动重启 Audiosrv（那要管理员且影响全机）。
+        const bool escalate = consec_fail >= 4;
+        if (escalate && !endpoint_gone) {
+          BOOST_LOG(error) << "host audio unavailable: capture stalled (attempts="sv << (consec_fail + 1)
+                           << "), rebuilding the whole capture chain"sv;
+        }
+
+        if (endpoint_gone || escalate) {
           // The endpoint itself is gone: the one case where the whole chain is opened again
           mic.reset();
           if (control->default_output_missing()) {
@@ -732,6 +817,7 @@ namespace audio {
         }
 
         // 1s, 2s, 5s, then every 10s: the delay stops growing at 10 seconds and the attempts never stop
+        ++consec_fail;
         static const std::uint32_t backoff_ms[] = { 1000, 2000, 5000, 10000 };
         const auto delay_ms = backoff_ms[std::min<std::uint32_t>(attempt, 4) - 1];
         BOOST_LOG(warning) << "Audio capture: reinit #"sv << reinit_seq << " failed ("sv << reason << "), retry in "sv
@@ -777,6 +863,10 @@ namespace audio {
       sample_buffer.resize(frame_size * capture_channels);
 
       auto status = mic->sample(sample_buffer);
+
+      // 0.3-06i I7：每 10 s 一行 AOUT，pkt=0 的窗口也照打（那正是主机没供包的证据）
+      aout_dump_window();
+
       switch (status) {
         case platf::capture_e::ok:
           break;
@@ -804,6 +894,8 @@ namespace audio {
 
       samples->raise(std::move(sample_buffer));
     }
+
+    aout_dump_window(true);
 
     BOOST_LOG(info) << "Audio capture sampling loop ended (shutdown requested)";
   }
